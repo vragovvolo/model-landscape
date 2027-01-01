@@ -50,6 +50,7 @@ from model_landscape.services.refresh_jobs import (
     validate_workspace_readiness,
     workspace_readiness_payload,
 )
+from model_landscape.services.sql_utils import validate_single_identifier
 from model_landscape.services.thresholds import THRESHOLD_METRICS, get_thresholds, merged_thresholds
 from model_landscape.services.user_auth import SourceAccessError, resolve_source_warehouse
 from model_landscape.ui import charts
@@ -1286,21 +1287,33 @@ def _feature_candidates(scan_data: dict | None, reserved_columns: list[str | Non
 
 
 def _session_config(data: dict | None) -> dict:
-    payload = data or {}
-    return {
-        "control_plane_catalog": (
+    payload = data if isinstance(data, dict) else {}
+    if settings.allow_session_namespace_override:
+        raw_catalog = str(
             payload.get("control_plane_catalog") or settings.control_plane_catalog
-        ).strip(),
-        "control_plane_schema": (
+        ).strip()
+        raw_schema = str(
             payload.get("control_plane_schema") or settings.control_plane_schema
-        ).strip(),
-        "lakebase_instance_name": (
+        ).strip()
+        lakebase_instance_name = str(
             payload.get("lakebase_instance_name") or settings.lakebase_instance_name
-        ).strip(),
-        "lakebase_database_name": (
+        ).strip()
+        lakebase_database_name = str(
             payload.get("lakebase_database_name") or settings.lakebase_database_name
-        ).strip(),
-        "lakebase_schema": (payload.get("lakebase_schema") or settings.lakebase_schema).strip(),
+        ).strip()
+        lakebase_schema = str(payload.get("lakebase_schema") or settings.lakebase_schema).strip()
+    else:
+        raw_catalog = str(settings.control_plane_catalog or "").strip()
+        raw_schema = str(settings.control_plane_schema or "").strip()
+        lakebase_instance_name = str(settings.lakebase_instance_name or "").strip()
+        lakebase_database_name = str(settings.lakebase_database_name or "").strip()
+        lakebase_schema = str(settings.lakebase_schema or "").strip()
+    return {
+        "control_plane_catalog": validate_single_identifier(raw_catalog),
+        "control_plane_schema": validate_single_identifier(raw_schema),
+        "lakebase_instance_name": lakebase_instance_name,
+        "lakebase_database_name": lakebase_database_name,
+        "lakebase_schema": lakebase_schema,
     }
 
 
@@ -2157,6 +2170,13 @@ def register_callbacks(app) -> None:
     ):
         try:
             step = max(1, min(int(current_step or 1), len(onboarding.STEP_LABELS)))
+            if not settings.allow_session_namespace_override:
+                pinned_session = _session_config(None)
+                control_plane_catalog = pinned_session["control_plane_catalog"]
+                control_plane_schema = pinned_session["control_plane_schema"]
+                lakebase_instance_name = pinned_session["lakebase_instance_name"]
+                lakebase_database_name = pinned_session["lakebase_database_name"]
+                lakebase_schema = pinned_session["lakebase_schema"]
             control_plane_ready = _control_plane_ready(
                 control_plane_ready_state,
                 control_plane_catalog=control_plane_catalog,
@@ -2963,15 +2983,17 @@ def register_callbacks(app) -> None:
         create_catalog_value,
     ):
         _invalidate_workspace_lakebase_instances_cache()
-        session = {
-            "control_plane_catalog": (control_plane_catalog or "").strip(),
-            "control_plane_schema": (control_plane_schema or "").strip(),
-            "lakebase_instance_name": (lakebase_instance_name or "").strip(),
-            "lakebase_database_name": (lakebase_database_name or "").strip(),
-            "lakebase_schema": (lakebase_schema or "").strip(),
-        }
-        backend = _make_backend(session)
         try:
+            session = _session_config(
+                {
+                    "control_plane_catalog": (control_plane_catalog or "").strip(),
+                    "control_plane_schema": (control_plane_schema or "").strip(),
+                    "lakebase_instance_name": (lakebase_instance_name or "").strip(),
+                    "lakebase_database_name": (lakebase_database_name or "").strip(),
+                    "lakebase_schema": (lakebase_schema or "").strip(),
+                }
+            )
+            backend = _make_backend(session)
             backend.repository.ensure_control_plane(
                 create_catalog="create_catalog" in (create_catalog_value or [])
             )
@@ -3024,13 +3046,21 @@ def register_callbacks(app) -> None:
         ready_state,
     ):
         _invalidate_workspace_lakebase_instances_cache()
-        session = {
-            "control_plane_catalog": (control_plane_catalog or "").strip(),
-            "control_plane_schema": (control_plane_schema or "").strip(),
-            "lakebase_instance_name": (lakebase_instance_name or "").strip(),
-            "lakebase_database_name": (lakebase_database_name or "").strip(),
-            "lakebase_schema": (lakebase_schema or "").strip(),
-        }
+        try:
+            session = _session_config(
+                {
+                    "control_plane_catalog": (control_plane_catalog or "").strip(),
+                    "control_plane_schema": (control_plane_schema or "").strip(),
+                    "lakebase_instance_name": (lakebase_instance_name or "").strip(),
+                    "lakebase_database_name": (lakebase_database_name or "").strip(),
+                    "lakebase_schema": (lakebase_schema or "").strip(),
+                }
+            )
+        except ValueError as error:
+            return (
+                _status_alert(_user_action_error_message("Validation", error), "danger"),
+                no_update,
+            )
         readiness_state = _workspace_readiness_for_session(ready_state, session)
         return _render_workspace_readiness(readiness_state), readiness_state
 
@@ -3135,13 +3165,22 @@ def register_callbacks(app) -> None:
         labels_order_col = (labels_order_col or "").strip()
         model_id_value = (model_id_value or "").strip()
         model_version_value = (model_version_value or "").strip()
-        session = {
-            "control_plane_catalog": (control_plane_catalog or "").strip(),
-            "control_plane_schema": (control_plane_schema or "").strip(),
-            "lakebase_instance_name": (lakebase_instance_name or "").strip(),
-            "lakebase_database_name": (lakebase_database_name or "").strip(),
-            "lakebase_schema": (lakebase_schema or "").strip(),
-        }
+        try:
+            session = _session_config(
+                {
+                    "control_plane_catalog": (control_plane_catalog or "").strip(),
+                    "control_plane_schema": (control_plane_schema or "").strip(),
+                    "lakebase_instance_name": (lakebase_instance_name or "").strip(),
+                    "lakebase_database_name": (lakebase_database_name or "").strip(),
+                    "lakebase_schema": (lakebase_schema or "").strip(),
+                }
+            )
+        except ValueError as error:
+            return (
+                _status_alert(_user_action_error_message("Save", error), "danger"),
+                no_update,
+                no_update,
+            )
         if not _ready_for_session(ready_state, session):
             return (
                 _status_alert(
@@ -6043,28 +6082,19 @@ def register_callbacks(app) -> None:
             return _status_alert(
                 "Select a monitor before triggering its initial refresh.", "warning"
             ), no_update
-        backend = _make_backend(session_data)
+        session = _session_config(session_data)
+        backend = _make_backend(session)
         config = _get_monitor_config_for_reference(backend, model_id)
         if not config:
             return _status_alert("Selected monitor no longer exists.", "warning"), no_update
         try:
             trigger = trigger_refresh_job(
                 model_key=config.model_key,
-                control_plane_catalog=(session_data or {}).get(
-                    "control_plane_catalog", settings.control_plane_catalog
-                ),
-                control_plane_schema=(session_data or {}).get(
-                    "control_plane_schema", settings.control_plane_schema
-                ),
-                lakebase_instance_name=(session_data or {}).get(
-                    "lakebase_instance_name", settings.lakebase_instance_name
-                ),
-                lakebase_database_name=(session_data or {}).get(
-                    "lakebase_database_name", settings.lakebase_database_name
-                ),
-                lakebase_schema=(session_data or {}).get(
-                    "lakebase_schema", settings.lakebase_schema
-                ),
+                control_plane_catalog=session["control_plane_catalog"],
+                control_plane_schema=session["control_plane_schema"],
+                lakebase_instance_name=session["lakebase_instance_name"],
+                lakebase_database_name=session["lakebase_database_name"],
+                lakebase_schema=session["lakebase_schema"],
                 scope="bootstrap",
             )
         except Exception as error:

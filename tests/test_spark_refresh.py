@@ -1242,3 +1242,74 @@ def test_existing_window_keys_raise_on_unreadable_windows(monkeypatch) -> None:
 
     with pytest.raises(Exception, match="INTERNAL_ERROR"):
         repository.get_existing_window_keys("model-a")
+
+
+def test_spark_sql_string_literal_escapes_backslashes_and_quotes_and_rejects_nul() -> None:
+    from model_landscape.services.spark_refresh import _spark_col, _sql_string_literal
+
+    assert _sql_string_literal("plain_model") == "'plain_model'"
+    assert _sql_string_literal("a'b") == r"'a\'b'"
+    assert _sql_string_literal(r"a\b") == r"'a\\b'"
+    # Spark SQL backslash+quote injection payload must not break out of string literal.
+    assert _sql_string_literal(r"\' OR 1=1 --") == r"'\\\' OR 1=1 --'"
+    with pytest.raises(ValueError, match="NUL"):
+        _sql_string_literal("bad\x00key")
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        _spark_col("col`; DROP TABLE x --")
+
+
+def test_spark_repository_quotes_hyphenated_source_and_labels_tables() -> None:
+    read_tables: list[str] = []
+
+    class _FakeSparkFrame:
+        def __init__(self, columns: list[str]) -> None:
+            self.columns = columns
+
+        def select(self, *_args):
+            return self
+
+        def where(self, *_args):
+            return self
+
+        def distinct(self):
+            return self
+
+        def limit(self, _n: int):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+    class _StubSpark:
+        def table(self, name: str) -> _FakeSparkFrame:
+            read_tables.append(name)
+            return _FakeSparkFrame(
+                ["event_ts", "prediction", "entity_id", "label", "label_ts", "amount"]
+            )
+
+    repository = SparkRefreshRepository.__new__(SparkRefreshRepository)
+    repository._spark = _StubSpark()
+    repository._table_names = TableNames("prod-ml-catalog", "model-obs")
+
+    config = MonitorConfig(
+        model_key="spark_hyphen",
+        display_name="Spark Hyphen",
+        source_table="prod-cat.ml-schema.inference-logs",
+        labels_table="prod-cat.ml-schema.ext-labels",
+        labels_join_col="entity_id",
+        labels_order_col="label_ts",
+        contract=InferenceContract(
+            timestamp_col="event_ts",
+            prediction_col="prediction",
+            entity_id_col="entity_id",
+            label_col="label",
+            feature_columns=("amount",),
+        ),
+    )
+
+    repository.validate_monitor_source(config)
+
+    assert read_tables == [
+        "`prod-cat`.`ml-schema`.`inference-logs`",
+        "`prod-cat`.`ml-schema`.`ext-labels`",
+    ]

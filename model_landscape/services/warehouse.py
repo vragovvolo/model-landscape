@@ -14,7 +14,7 @@ from collections.abc import Sequence
 import numpy as np
 import pandas as pd
 
-from model_landscape.services.sql_utils import validate_identifier
+from model_landscape.services.sql_utils import quote_table
 
 logger = logging.getLogger(__name__)
 
@@ -723,8 +723,8 @@ class WarehouseConnection:
             self._invalidate_cache()
 
     def describe_table(self, table_name: str, *, cache: bool = True) -> pd.DataFrame:
-        validate_identifier(table_name)
-        frame = self.query(f"DESCRIBE TABLE {table_name}", cache=cache)
+        quoted = quote_table(table_name)
+        frame = self.query(f"DESCRIBE TABLE {quoted}", cache=cache)
         if frame.empty or "col_name" not in frame.columns:
             return pd.DataFrame(columns=["col_name", "data_type"])
         frame = frame[~frame["col_name"].astype(str).str.startswith("#", na=False)].copy()

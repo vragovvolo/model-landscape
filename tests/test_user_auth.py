@@ -187,6 +187,133 @@ def test_save_validation_runs_as_user(fake_sql, flask_app) -> None:
     assert sp.statements == []
 
 
+@pytest.mark.parametrize(
+    ("model_id_col", "model_id_value"),
+    [
+        (None, None),
+        ("model_id", "fraud_v1"),
+    ],
+)
+def test_save_validation_always_enforces_user_select_regardless_of_model_id(
+    fake_sql, flask_app, model_id_col: str | None, model_id_value: str | None
+) -> None:
+    from model_landscape.domain.models import InferenceContract, MonitorConfig
+
+    config = MonitorConfig(
+        model_key="fraud",
+        display_name="Fraud",
+        source_table=SOURCE_TABLE,
+        model_id_value=model_id_value,
+        contract=InferenceContract(
+            timestamp_col="ts",
+            prediction_col="score",
+            model_id_col=model_id_col,
+            feature_columns=("score",),
+        ),
+    )
+    with flask_app.test_request_context(headers={USER_TOKEN_HEADER: DENIED_TOKEN}):
+        repository, sp = _repository(resolve_source_warehouse)
+        with pytest.raises(SourceAccessDeniedError):
+            repository.validate_monitor_source(config)
+
+    assert sp.statements == []
+    assert any("WHERE 1=0" in sql for token, sql in fake_sql.statements if token == DENIED_TOKEN)
+
+
+def test_save_validation_enforces_user_select_on_labels_table_even_with_order_col(
+    monkeypatch, flask_app
+) -> None:
+    from databricks import sql as databricks_sql
+
+    from model_landscape.domain.models import InferenceContract, MonitorConfig
+
+    labels_table = "main.inference.restricted_labels"
+    statements: list[tuple[str, str]] = []
+
+    class _LabelsDeniedCursor:
+        def __init__(self, token: str) -> None:
+            self._token = token
+            self.description = None
+            self._rows: list[tuple] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def execute(self, statement: str, parameters=None) -> None:
+            statements.append((self._token, statement))
+            if statement.startswith("DESCRIBE TABLE"):
+                self.description = [("col_name",), ("data_type",), ("comment",)]
+                if labels_table in statement:
+                    self._rows = [
+                        ("entity_id", "string", ""),
+                        ("label", "int", ""),
+                        ("label_ts", "timestamp", ""),
+                    ]
+                else:
+                    self._rows = [
+                        ("ts", "timestamp", ""),
+                        ("score", "double", ""),
+                        ("entity_id", "string", ""),
+                    ]
+                return
+            if labels_table in statement and self._token == DENIED_TOKEN:
+                raise RuntimeError(
+                    "[INSUFFICIENT_PERMISSIONS] Insufficient privileges: User does not have "
+                    f"SELECT on Table '{labels_table}'."
+                )
+            self.description = [("ts",), ("score",)]
+            self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _LabelsDeniedConnection:
+        def __init__(self, token: str) -> None:
+            self._token = token
+
+        def cursor(self):
+            return _LabelsDeniedCursor(self._token)
+
+        def close(self) -> None:
+            return None
+
+    def _connect(*, server_hostname, http_path, access_token=None, **kwargs):
+        del server_hostname, http_path, kwargs
+        return _LabelsDeniedConnection(access_token)
+
+    monkeypatch.setattr(databricks_sql, "connect", _connect)
+
+    config = MonitorConfig(
+        model_key="fraud",
+        display_name="Fraud",
+        source_table=SOURCE_TABLE,
+        labels_table=labels_table,
+        labels_join_col="entity_id",
+        labels_order_col="label_ts",
+        contract=InferenceContract(
+            timestamp_col="ts",
+            prediction_col="score",
+            entity_id_col="entity_id",
+            label_col="label",
+            feature_columns=("score",),
+        ),
+    )
+    with flask_app.test_request_context(headers={USER_TOKEN_HEADER: DENIED_TOKEN}):
+        repository, sp = _repository(resolve_source_warehouse)
+        with pytest.raises(SourceAccessDeniedError):
+            repository.validate_monitor_source(config)
+
+    assert sp.statements == []
+    assert any(
+        labels_table in stmt and "WHERE 1=0" in stmt
+        for token, stmt in statements
+        if token == DENIED_TOKEN
+    )
+
+
 def test_control_plane_reads_stay_on_service_principal(fake_sql, flask_app) -> None:
     with flask_app.test_request_context(headers={USER_TOKEN_HEADER: ALLOWED_TOKEN}):
         repository, sp = _repository(resolve_source_warehouse)
@@ -233,6 +360,10 @@ def test_user_connection_is_read_only(fake_sql) -> None:
         connection.execute("DELETE FROM cp.control.monitor_configs")
     assert fake_sql.statements == []
     assert "secret-user-token" not in repr(connection)
+    assert not hasattr(connection, "access_token")
+    assert connection.matches_token("secret-user-token") is True
+    assert connection.matches_token("different-token") is False
+    assert connection.matches_token("") is False
 
 
 def test_missing_token_falls_back_to_sp_with_warning(flask_app, caplog, monkeypatch) -> None:

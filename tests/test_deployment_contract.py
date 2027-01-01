@@ -251,3 +251,31 @@ def test_app_declares_user_authorization_for_source_reads() -> None:
     # A deployed app must not silently fall back to the service principal.
     assert bundle_env["REQUIRE_USER_AUTH"]["value"] == "true"
     assert template_env["REQUIRE_USER_AUTH"]["value"] == "true"
+
+
+def test_manual_setup_dependencies_and_security_env_stay_in_sync() -> None:
+    from model_landscape.manual_setup import (
+        REFRESH_JOB_PYPI_DEPENDENCIES,
+        ManualAppSettings,
+        build_manual_app_yaml,
+    )
+
+    assert list(REFRESH_JOB_PYPI_DEPENDENCIES) == _extra("app")
+    repinned = {
+        Requirement(spec).name.lower() for spec in REFRESH_JOB_PYPI_DEPENDENCIES
+    } & _wheel_dependency_names()
+    assert repinned == set()
+
+    rendered = yaml.safe_load(
+        build_manual_app_yaml(
+            ManualAppSettings(
+                app_name="model-landscape",
+                sql_warehouse_id="wh-1",
+                control_plane_catalog="cp_cat",
+                control_plane_schema="cp_schema",
+            )
+        )
+    )
+    env = {entry["name"]: entry["value"] for entry in rendered["env"]}
+    assert env["MLFLOW_TRACKING_URI"] == "databricks"
+    assert env["REQUIRE_USER_AUTH"] == "true"

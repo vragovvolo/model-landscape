@@ -1,20 +1,19 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
+# Core dependencies come from the wheel's own metadata (pyproject.toml).
+# Cluster `whl` libraries cannot request wheel extras, so keep this tuple
+# aligned with pyproject.toml's `[app]` extra.
 REFRESH_JOB_PYPI_DEPENDENCIES: tuple[str, ...] = (
-    "dash>=3.0,<4.0",
+    "dash>=3.0,<5.0",
     "dash-bootstrap-components>=2.0,<3.0",
     "databricks-sdk>=0.81,<1.0",
-    "databricks-sql-connector>=3.0,<4.0",
-    "mlflow-skinny>=2.20",
-    "numpy>=1.26",
-    "pandas>=2.2",
-    "plotly>=5.24",
+    "databricks-sql-connector[pyarrow]>=3.7.5,<5.0",
     "psycopg[binary]>=3.2,<4.0",
-    "scikit-learn>=1.5",
 )
 
 MANUAL_SOURCE_ITEMS: tuple[str, ...] = (
@@ -81,6 +80,8 @@ def build_manual_app_yaml(settings: ManualAppSettings) -> str:
         "  - model_landscape.app",
         "",
         "env:",
+        "  - name: MLFLOW_TRACKING_URI",
+        f"    value: {_yaml_string('databricks')}",
         "  - name: APP_TITLE",
         f"    value: {_yaml_string('Model Landscape')}",
         "  - name: CONTROL_PLANE_CATALOG",
@@ -103,6 +104,8 @@ def build_manual_app_yaml(settings: ManualAppSettings) -> str:
         f"    value: {_yaml_string(settings.bootstrap_refresh_job_id.strip())}",
         "  - name: BOOTSTRAP_REFRESH_JOB_NAME",
         f"    value: {_yaml_string(settings.bootstrap_refresh_job_name.strip())}",
+        "  - name: REQUIRE_USER_AUTH",
+        f"    value: {_yaml_string('true')}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -186,6 +189,25 @@ def build_manual_refresh_job_payload(settings: ManualRefreshJobSettings) -> dict
     }
 
 
+def _wheel_sort_key(wheel: Path) -> tuple[object, ...]:
+    parts = wheel.stem.split("-")
+    version_text = parts[1] if len(parts) >= 2 else ""
+    try:
+        from packaging.version import InvalidVersion, Version
+
+        try:
+            return (1, Version(version_text), wheel.name)
+        except InvalidVersion:
+            return (0, Version("0"), wheel.name)
+    except ImportError:
+        numeric = tuple(
+            (0, int(token)) if token.isdigit() else (1, token)
+            for token in re.split(r"([0-9]+)", version_text)
+            if token
+        )
+        return (1 if version_text else 0, numeric, wheel.name)
+
+
 def find_built_wheel(dist_dir: Path) -> Path | None:
-    wheels = sorted(dist_dir.glob("model_landscape-*.whl"))
+    wheels = sorted(dist_dir.glob("model_landscape-*.whl"), key=_wheel_sort_key)
     return wheels[-1] if wheels else None

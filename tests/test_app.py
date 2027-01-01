@@ -4091,3 +4091,123 @@ def test_incident_alert_setup_status_reports_sync_failure_without_raising(monkey
 
     assert "incident alert could not be created or updated" in rendered
     assert "PERMISSION_DENIED" in rendered
+
+
+def test_session_config_pins_namespace_to_server_settings_when_override_locked(
+    monkeypatch,
+) -> None:
+    locked_settings = SimpleNamespace(
+        allow_session_namespace_override=False,
+        control_plane_catalog="pinned_catalog",
+        control_plane_schema="pinned_schema",
+        lakebase_instance_name="pinned-lb",
+        lakebase_database_name="pinned-db",
+        lakebase_schema="pinned_ui",
+    )
+    monkeypatch.setattr(callbacks_module, "settings", locked_settings)
+
+    resolved = callbacks_module._session_config(
+        {
+            "control_plane_catalog": "attacker_catalog",
+            "control_plane_schema": "attacker_schema",
+            "lakebase_instance_name": "attacker-lb",
+            "lakebase_database_name": "attacker-db",
+            "lakebase_schema": "attacker_ui",
+        }
+    )
+
+    assert resolved == {
+        "control_plane_catalog": "pinned_catalog",
+        "control_plane_schema": "pinned_schema",
+        "lakebase_instance_name": "pinned-lb",
+        "lakebase_database_name": "pinned-db",
+        "lakebase_schema": "pinned_ui",
+    }
+
+
+def test_session_config_allows_valid_overrides_and_rejects_injection_when_unlocked(
+    monkeypatch,
+) -> None:
+    unlocked_settings = SimpleNamespace(
+        allow_session_namespace_override=True,
+        control_plane_catalog="default_catalog",
+        control_plane_schema="default_schema",
+        lakebase_instance_name="",
+        lakebase_database_name="",
+        lakebase_schema="model_landscape_ui",
+    )
+    monkeypatch.setattr(callbacks_module, "settings", unlocked_settings)
+
+    resolved = callbacks_module._session_config(
+        {
+            "control_plane_catalog": "dev-catalog",
+            "control_plane_schema": "dev_schema",
+            "lakebase_instance_name": "dev-lb",
+            "lakebase_database_name": "dev-db",
+            "lakebase_schema": "dev_ui",
+        }
+    )
+    assert resolved == {
+        "control_plane_catalog": "dev-catalog",
+        "control_plane_schema": "dev_schema",
+        "lakebase_instance_name": "dev-lb",
+        "lakebase_database_name": "dev-db",
+        "lakebase_schema": "dev_ui",
+    }
+
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        callbacks_module._session_config(
+            {
+                "control_plane_catalog": "main; DROP TABLE x --",
+                "control_plane_schema": "dev_schema",
+            }
+        )
+
+
+def test_trigger_reference_bootstrap_respects_locked_session_namespace(monkeypatch) -> None:
+    locked_settings = SimpleNamespace(
+        allow_session_namespace_override=False,
+        control_plane_catalog="pinned_catalog",
+        control_plane_schema="pinned_schema",
+        lakebase_instance_name="pinned-lb",
+        lakebase_database_name="pinned-db",
+        lakebase_schema="pinned_ui",
+    )
+    monkeypatch.setattr(callbacks_module, "settings", locked_settings)
+    captured_trigger: dict[str, object] = {}
+
+    class _FakeBackend:
+        def get_monitor_config(self, model_id):
+            assert model_id == "fraud_model_demo"
+            return SimpleNamespace(model_key="fraud_model_demo", display_name="Fraud Model Demo")
+
+    monkeypatch.setattr(callbacks_module, "_make_backend", lambda session_data: _FakeBackend())
+
+    def _fake_trigger(**kwargs):
+        captured_trigger.update(kwargs)
+        return SimpleNamespace(job_id=123, run_id=456)
+
+    monkeypatch.setattr(callbacks_module, "trigger_refresh_job", _fake_trigger)
+    app = create_app()
+    fn = _find_callback_by_input_and_output(
+        app, "reference-run-bootstrap-btn", "reference-page-status"
+    )
+
+    fn(
+        1,
+        "fraud_model_demo",
+        None,
+        {
+            "control_plane_catalog": "attacker_catalog",
+            "control_plane_schema": "attacker_schema",
+            "lakebase_instance_name": "attacker-lb",
+            "lakebase_database_name": "attacker-db",
+            "lakebase_schema": "attacker_ui",
+        },
+    )
+
+    assert captured_trigger["control_plane_catalog"] == "pinned_catalog"
+    assert captured_trigger["control_plane_schema"] == "pinned_schema"
+    assert captured_trigger["lakebase_instance_name"] == "pinned-lb"
+    assert captured_trigger["lakebase_database_name"] == "pinned-db"
+    assert captured_trigger["lakebase_schema"] == "pinned_ui"

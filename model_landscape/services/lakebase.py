@@ -7,7 +7,7 @@ from typing import Any
 import pandas as pd
 
 from model_landscape.domain.models import MonitorConfig
-from model_landscape.services.sql_utils import validate_identifier
+from model_landscape.services.sql_utils import validate_single_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +154,7 @@ class LakebaseConnection:
 class LakebaseReadModel:
     def __init__(self, connection: LakebaseConnection, schema: str) -> None:
         self._connection = connection
-        self._schema = validate_identifier(schema)
+        self._schema = validate_single_identifier(schema)
 
     @property
     def configured(self) -> bool:

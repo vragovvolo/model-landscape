@@ -10,11 +10,13 @@ refresh job keep running as the app service principal.
 When the header is absent (local development, or an app deployed without
 user authorization), ``REQUIRE_USER_AUTH`` decides what happens:
 
-- ``true``: source reads fail with ``UserAuthRequiredError``. The bundle and
-  ``app.yaml`` set this, so a deployed app never reads source data with the
-  service principal's privileges on a user's behalf.
-- ``false`` (the code default, for local development): source reads fall back
-  to the service principal and the app logs a warning.
+- ``true`` (the default in deployed Databricks Apps when ``DATABRICKS_APP_PORT``
+  is set, and explicitly configured by the bundle and ``app.yaml``): source
+  reads fail with ``UserAuthRequiredError``, so a deployed app never reads
+  source data with the service principal's privileges on a user's behalf.
+- ``false`` (the default in local development when ``DATABRICKS_APP_PORT`` is
+  unset): source reads fall back to the service principal and the app logs a
+  warning.
 
 The token is never logged, cached across requests, or shared between users:
 each Flask request gets its own connection, closed when the request ends.
@@ -23,6 +25,7 @@ each Flask request gets its own connection, closed when the request ends.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import os
 import re
@@ -115,13 +118,16 @@ class UserWarehouseConnection(WarehouseConnection):
         self._conn = None
         self._cache = {}
         self._access_token = access_token
+        self._token_digest = hashlib.sha256(access_token.encode("utf-8")).digest()
 
     def __repr__(self) -> str:
         return f"UserWarehouseConnection(warehouse_id={self._warehouse_id!r})"
 
-    @property
-    def access_token(self) -> str:
-        return self._access_token
+    def matches_token(self, token: str) -> bool:
+        if not token:
+            return False
+        candidate = hashlib.sha256(token.encode("utf-8")).digest()
+        return hmac.compare_digest(self._token_digest, candidate)
 
     def _get_connection(self):
         if not self._warehouse_id:
@@ -241,7 +247,7 @@ def _request_user_warehouse(token: str, sp_warehouse) -> UserWarehouseConnection
     from flask import g
 
     existing = getattr(g, _REQUEST_WAREHOUSE_ATTR, None)
-    if isinstance(existing, UserWarehouseConnection) and existing.access_token == token:
+    if isinstance(existing, UserWarehouseConnection) and existing.matches_token(token):
         return existing
     if isinstance(existing, UserWarehouseConnection):
         existing.close()
