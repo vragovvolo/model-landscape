@@ -4148,11 +4148,19 @@ class ControlPlaneRepository:
         except Exception as error:
             logger.warning("Lakebase read-model sync failed: %s", error)
 
+    def _read_model_projection_synced(self) -> bool:
+        if not self._read_model or not self._read_model.configured:
+            return False
+        checker = getattr(self._read_model, "has_synced_projection", None)
+        if not callable(checker):
+            return False
+        return bool(checker())
+
     def get_monitor_summary(self) -> pd.DataFrame:
         if self._read_model and self._read_model.configured:
             try:
                 summary = self._read_model.get_monitor_summary()
-                if not summary.empty:
+                if not summary.empty or self._read_model_projection_synced():
                     return summary
                 logger.warning("Lakebase summary read returned no rows, falling back to warehouse.")
             except Exception as error:
@@ -4163,7 +4171,7 @@ class ControlPlaneRepository:
         if self._read_model and self._read_model.configured:
             try:
                 incidents = self._read_model.get_open_incidents()
-                if not incidents.empty:
+                if not incidents.empty or self._read_model_projection_synced():
                     return incidents
                 logger.warning(
                     "Lakebase incidents read returned no rows, falling back to warehouse."
@@ -4190,20 +4198,11 @@ def _build_read_model(
     enabled = (
         settings.use_lakebase_read_model
         if use_lakebase_read_model is None
-        else use_lakebase_read_model
+        else bool(use_lakebase_read_model)
     )
-    if not enabled and not any(
-        (
-            lakebase_instance_name,
-            lakebase_database_name,
-            lakebase_host,
-            settings.lakebase_instance_name,
-            settings.lakebase_database_name,
-            settings.lakebase_host,
-        )
-    ):
+    if not enabled:
         return None
-    connection = LakebaseConnection(
+    connection = LakebaseConnection.get_pooled(
         instance_name=lakebase_instance_name
         if lakebase_instance_name is not None
         else settings.lakebase_instance_name,

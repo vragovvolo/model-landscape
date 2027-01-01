@@ -38,6 +38,19 @@ def test_build_manual_app_yaml_uses_literal_warehouse_id() -> None:
     parsed = yaml.safe_load(text)
     env = {entry["name"]: entry["value"] for entry in parsed["env"]}
 
+    assert parsed["command"] == [
+        "gunicorn",
+        "--bind",
+        "0.0.0.0:8000",
+        "--workers",
+        "2",
+        "--threads",
+        "4",
+        "--timeout",
+        "120",
+        "model_landscape.app:create_wsgi_app()",
+    ]
+    assert all(isinstance(token, str) for token in parsed["command"])
     assert 'value: "wh-123"' in text
     assert "valueFrom: sql_warehouse" not in text
     assert "PYTHONPATH" not in text
@@ -174,6 +187,20 @@ def test_prepare_existing_app_source_script_writes_manual_app_yaml(tmp_path: Pat
     )
 
     text = (output_dir / "app.yaml").read_text()
+    parsed = yaml.safe_load(text)
+    assert parsed["command"] == [
+        "gunicorn",
+        "--bind",
+        "0.0.0.0:8000",
+        "--workers",
+        "2",
+        "--threads",
+        "4",
+        "--timeout",
+        "120",
+        "model_landscape.app:create_wsgi_app()",
+    ]
+    assert all(isinstance(token, str) for token in parsed["command"])
     assert 'value: "wh-123"' in text
     assert 'value: "databricks"' in text
     assert 'value: "true"' in text

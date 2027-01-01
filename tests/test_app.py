@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
-from dash import dcc, no_update
+from dash import Dash, dcc, no_update
 from dash.development.base_component import Component
+from flask import Flask
 
 from model_landscape import app as app_module
 from model_landscape import callbacks as callbacks_module
@@ -18,6 +20,7 @@ from model_landscape.app import (
     _selected_model_from_search,
     _workspace_lakebase_instances,
     create_app,
+    create_wsgi_app,
 )
 from model_landscape.callbacks import (
     _format_runtime_setting_value,
@@ -4211,3 +4214,87 @@ def test_trigger_reference_bootstrap_respects_locked_session_namespace(monkeypat
     assert captured_trigger["lakebase_instance_name"] == "pinned-lb"
     assert captured_trigger["lakebase_database_name"] == "pinned-db"
     assert captured_trigger["lakebase_schema"] == "pinned_ui"
+
+
+def test_create_wsgi_app_exposes_flask_callable_healthz_and_security_headers() -> None:
+    dash_app = create_app()
+    assert isinstance(dash_app, Dash)
+
+    wsgi_app = create_wsgi_app()
+    assert isinstance(wsgi_app, Flask)
+    assert callable(wsgi_app)
+
+    client = wsgi_app.test_client()
+
+    health_response = client.get("/healthz")
+    assert health_response.status_code == 200
+    assert health_response.get_json() == {"status": "ok"}
+    assert health_response.headers["X-Content-Type-Options"] == "nosniff"
+    assert health_response.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert health_response.headers["Referrer-Policy"] == "no-referrer"
+    assert health_response.headers["Cache-Control"] == "no-store"
+
+    for path in ("/", "/_dash-layout"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+        assert response.headers["Referrer-Policy"] == "no-referrer"
+        assert response.headers["Cache-Control"] == "no-store"
+
+    callback_response = client.post(
+        "/_dash-update-component",
+        json={
+            "output": "page-content.children",
+            "outputs": {"id": "page-content", "property": "children"},
+            "inputs": [{"id": "url", "property": "pathname", "value": "/"}],
+            "changedPropIds": ["url.pathname"],
+            "state": [],
+        },
+    )
+    assert callback_response.status_code == 200
+    assert callback_response.headers["X-Content-Type-Options"] == "nosniff"
+    assert callback_response.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert callback_response.headers["Referrer-Policy"] == "no-referrer"
+    assert callback_response.headers["Cache-Control"] == "no-store"
+
+    index_html = client.get("/").get_data(as_text=True)
+    suite_match = re.search(r'"(/_dash-component-suites/[^"]+)"', index_html)
+    assert suite_match is not None
+    static_response = client.get(suite_match.group(1))
+    assert static_response.status_code == 200
+    assert static_response.headers["X-Content-Type-Options"] == "nosniff"
+    assert static_response.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert static_response.headers["Referrer-Policy"] == "no-referrer"
+    assert "no-store" not in static_response.headers.get("Cache-Control", "")
+
+    dash_health = dash_app.server.test_client().get("/healthz")
+    assert dash_health.status_code == 200
+    assert dash_health.get_json() == {"status": "ok"}
+    assert dash_health.headers["Cache-Control"] == "no-store"
+
+
+def test_app_module_defers_default_app_creation_until_accessed(monkeypatch) -> None:
+    created: list[Dash] = []
+    real_create_app = app_module.create_app
+
+    def _counting_create_app() -> Dash:
+        instance = real_create_app()
+        created.append(instance)
+        return instance
+
+    monkeypatch.setattr(app_module, "_default_app", None)
+    monkeypatch.setattr(app_module, "create_app", _counting_create_app)
+
+    wsgi_app = app_module.create_wsgi_app()
+    assert isinstance(wsgi_app, Flask)
+    assert len(created) == 1
+    assert app_module._default_app is None
+
+    default_app = app_module.app
+    default_server = app_module.server
+    assert default_server is default_app.server
+    assert len(created) == 2
+
+    with pytest.raises(AttributeError):
+        _ = app_module.does_not_exist

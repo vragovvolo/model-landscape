@@ -731,12 +731,17 @@ def build_refresh_job_named_params(
     if _clean(model_key):
         params["model_key"] = _clean(model_key)
 
+    use_lakebase = bool(getattr(settings, "use_lakebase_read_model", True))
     resolved_lakebase_schema = _clean(lakebase_schema) or _clean(settings.lakebase_schema)
     resolved_lakebase_instance = _clean(lakebase_instance_name)
     resolved_lakebase_database = _clean(lakebase_database_name)
     resolved_lakebase_host = _clean(settings.lakebase_host)
 
-    if resolved_lakebase_database and (resolved_lakebase_instance or resolved_lakebase_host):
+    if (
+        use_lakebase
+        and resolved_lakebase_database
+        and (resolved_lakebase_instance or resolved_lakebase_host)
+    ):
         params["use_lakebase_read_model"] = "true"
         if resolved_lakebase_instance:
             params["lakebase_instance_name"] = resolved_lakebase_instance

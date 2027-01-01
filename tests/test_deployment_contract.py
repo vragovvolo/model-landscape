@@ -152,7 +152,18 @@ def test_bundle_app_injects_resources_and_workspace_configuration() -> None:
     assert env["REFRESH_JOB_NAME"]["value"] == "${resources.jobs.refresh_control_plane.name}"
     assert all(entry.get("value") or entry.get("value_from") for entry in env.values())
     assert "PYTHONPATH" not in env
-    assert app["config"]["command"] == ["python", "-m", "model_landscape.app"]
+    assert app["config"]["command"] == [
+        "gunicorn",
+        "--bind",
+        "0.0.0.0:8000",
+        "--workers",
+        "2",
+        "--threads",
+        "4",
+        "--timeout",
+        "120",
+        "model_landscape.app:create_wsgi_app()",
+    ]
     assert (REPO_ROOT / "resources" / app["source_code_path"]).resolve() == REPO_ROOT
 
 
@@ -261,6 +272,13 @@ def test_manual_setup_dependencies_and_security_env_stay_in_sync() -> None:
     )
 
     assert list(REFRESH_JOB_PYPI_DEPENDENCIES) == _extra("app")
+    assert any(Requirement(spec).name.lower() == "gunicorn" for spec in _extra("app"))
+    requirements_lines = [
+        line.strip()
+        for line in (REPO_ROOT / "requirements.txt").read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert any(line.lower().startswith("gunicorn==") for line in requirements_lines)
     repinned = {
         Requirement(spec).name.lower() for spec in REFRESH_JOB_PYPI_DEPENDENCIES
     } & _wheel_dependency_names()
@@ -276,6 +294,8 @@ def test_manual_setup_dependencies_and_security_env_stay_in_sync() -> None:
             )
         )
     )
+    template = yaml.safe_load((REPO_ROOT / "app.yaml").read_text())
     env = {entry["name"]: entry["value"] for entry in rendered["env"]}
+    assert rendered["command"] == template["command"]
     assert env["MLFLOW_TRACKING_URI"] == "databricks"
     assert env["REQUIRE_USER_AUTH"] == "true"
