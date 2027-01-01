@@ -57,8 +57,9 @@ resources:
           job_cluster_key: ${var.refresh_compute.job_cluster_key}
           environment_key: ${var.refresh_compute.environment_key}
           libraries: ${var.refresh_compute.libraries}
-          max_retries: 2
-          min_retry_interval_millis: 60000
+          # Disable task-level retries so failed monitors are not masked by an
+          # immediate retry that skips monitors in failure backoff.
+          max_retries: 0
           timeout_seconds: ${var.refresh_timeout_seconds}
       schedule:
         quartz_cron_expression: "0 0 * * * ?"

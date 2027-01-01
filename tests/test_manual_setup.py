@@ -92,6 +92,8 @@ def test_build_manual_refresh_job_payload_uses_workspace_wheel_path() -> None:
     assert payload["job_clusters"][0]["new_cluster"]["num_workers"] == 4
     assert task["job_cluster_key"] == "refresh_compute"
     assert task["libraries"][0]["whl"].endswith(".whl")
+    assert task["max_retries"] == 0
+    assert "min_retry_interval_millis" not in task
     assert task["timeout_seconds"] == 14400
     packages = [library["pypi"]["package"] for library in task["libraries"][1:]]
     project = _pyproject()

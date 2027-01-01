@@ -1363,12 +1363,13 @@ class SparkRefreshRepository(ControlPlaneRepository):
     def prune_published_generations(self, model_key: str, *, keep: int = 2) -> None:
         keep = max(1, int(keep))
         try:
-            rows = list(
+            runs_df = self._read_table(self._table_names.refresh_runs).filter(
+                F.col("model_key") == F.lit(model_key)
+            )
+            published_rows = list(
                 _iter_local_rows(
-                    self._read_table(self._table_names.refresh_runs)
-                    .filter(
-                        (F.col("model_key") == F.lit(model_key))
-                        & F.col("generation_id").isNotNull()
+                    runs_df.filter(
+                        F.col("generation_id").isNotNull()
                         & (F.col("generation_id") != F.lit(""))
                         & F.col("published_at").isNotNull()
                     )
@@ -1377,28 +1378,74 @@ class SparkRefreshRepository(ControlPlaneRepository):
                         F.col("completed_at").desc(),
                         F.col("started_at").desc(),
                     )
-                    .select("generation_id")
+                    .select(
+                        "generation_id",
+                        F.col("published_at").cast("string").alias("published_at"),
+                    )
                     .limit(keep)
+                )
+            )
+            running_rows = list(
+                _iter_local_rows(
+                    runs_df.filter(
+                        (F.col("status") == F.lit("running"))
+                        & F.col("run_id").isNotNull()
+                        & (F.col("run_id") != F.lit(""))
+                    )
+                    .select("run_id")
+                    .distinct()
                 )
             )
         except Exception as error:
             logger.warning(
-                "Skipping generation cleanup for %s; could not list published generations: %s",
+                "Skipping generation cleanup for %s; could not list protected generations: %s",
                 model_key,
                 error,
             )
             return
-        generation_ids = [
-            str(row.get("generation_id") or "").strip()
-            for row in rows
-            if str(row.get("generation_id") or "").strip()
-        ]
+        generation_ids: list[str] = []
+        kept_published_at: list[str] = []
+        for row in published_rows:
+            generation_id = str(row.get("generation_id") or "").strip()
+            if not generation_id:
+                continue
+            if generation_id not in generation_ids:
+                generation_ids.append(generation_id)
+            published_at_text = str(row.get("published_at") or "").strip()
+            if published_at_text:
+                kept_published_at.append(published_at_text)
         if not generation_ids:
             return
-        literals = ", ".join(_sql_string_literal(generation_id) for generation_id in generation_ids)
+        oldest_kept_published_at = kept_published_at[-1] if kept_published_at else None
+        running_run_ids = [
+            str(row.get("run_id") or "").strip()
+            for row in running_rows
+            if str(row.get("run_id") or "").strip()
+        ]
+        protected_ids = list(dict.fromkeys([*generation_ids, *running_run_ids]))
+        literals = ", ".join(_sql_string_literal(run_id) for run_id in protected_ids)
+        model_key_literal = _sql_string_literal(model_key)
+        newer_published_clause = ""
+        if oldest_kept_published_at:
+            oldest_literal = _sql_string_literal(oldest_kept_published_at)
+            newer_published_clause = (
+                " AND NOT EXISTS ("
+                f"SELECT 1 FROM {self._table_names.refresh_runs} AS newer_published "
+                f"WHERE newer_published.model_key = {model_key_literal} "
+                "AND newer_published.published_at IS NOT NULL "
+                f"AND newer_published.published_at >= CAST({oldest_literal} AS TIMESTAMP) "
+                "AND newer_published.generation_id = _t.source_run_id"
+                ")"
+            )
         predicate = (
-            f"model_key = {_sql_string_literal(model_key)} "
-            f"AND COALESCE(source_run_id, '') NOT IN ({literals})"
+            f"_t.model_key = {model_key_literal} "
+            f"AND COALESCE(_t.source_run_id, '') NOT IN ({literals}) "
+            "AND NOT EXISTS ("
+            f"SELECT 1 FROM {self._table_names.refresh_runs} AS active_runs "
+            f"WHERE active_runs.model_key = {model_key_literal} "
+            "AND active_runs.status = 'running' "
+            "AND active_runs.run_id = _t.source_run_id"
+            f"){newer_published_clause}"
         )
         for table_name in self._generation_scoped_tables(include_quality_metrics=True):
             self._delete_where(table_name, predicate)
@@ -2104,7 +2151,8 @@ class SparkRefreshRepository(ControlPlaneRepository):
             ),
         )
         self._rewrite_quality_summary(model_key, source_run_id=generation_id)
-        self._sync_read_model()
+        if not source_run_id:
+            self._sync_read_model()
 
     def append_refresh_result(
         self, model_key: str, result: RefreshResult, source_run_id: str | None = None
@@ -2377,7 +2425,8 @@ class SparkRefreshRepository(ControlPlaneRepository):
             ),
         )
         self._rewrite_quality_summary(model_key, source_run_id=generation_id)
-        self._sync_read_model()
+        if not source_run_id:
+            self._sync_read_model()
 
     def _derive_quality_history_rows_from_df(
         self,

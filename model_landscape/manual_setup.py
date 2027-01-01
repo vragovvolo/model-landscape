@@ -191,8 +191,9 @@ def build_manual_refresh_job_payload(settings: ManualRefreshJobSettings) -> dict
                         for dependency in REFRESH_JOB_PYPI_DEPENDENCIES
                     ],
                 ],
-                "max_retries": 2,
-                "min_retry_interval_millis": 60000,
+                # Disable task-level retries so failed monitors are not masked by an
+                # immediate retry that skips monitors in failure backoff.
+                "max_retries": 0,
                 "timeout_seconds": settings.timeout_seconds,
             }
         ],

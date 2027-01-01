@@ -29,6 +29,9 @@ from model_landscape.services.spark_refresh import SparkDailyProfiles
 RefreshScope = Literal["scheduler", "bootstrap", "drift_quality", "performance_repair"]
 logger = logging.getLogger(__name__)
 
+MAX_FAILURE_BACKOFF_MINUTES = 1440
+_ALL_MONITOR_SCOPES: tuple[str, ...] = ("bootstrap", "drift_quality", "performance_repair")
+
 
 @dataclass(frozen=True)
 class RefreshCounts:
@@ -37,6 +40,7 @@ class RefreshCounts:
     quality_rows: int
     performance_rows: int
     incident_rows: int
+    failed_models: int = 0
 
 
 @dataclass(frozen=True)
@@ -46,6 +50,8 @@ class MonitorRefreshResult:
     status: Literal["completed", "skipped", "failed"]
     counts: RefreshCounts
     error: str | None = None
+    run_id: str | None = None
+    post_publish_errors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -53,10 +59,49 @@ class RefreshBatchResult:
     requested_scope: RefreshScope
     requested_mode: str
     results: tuple[MonitorRefreshResult, ...]
+    requested_model_key: str = ""
+    missing_requested_model_key: bool = False
+    post_publish_errors: tuple[str, ...] = ()
 
     @property
     def models(self) -> int:
         return sum(result.counts.models for result in self.results)
+
+    @property
+    def selected_models(self) -> int:
+        return len(self.results)
+
+    @property
+    def succeeded_models(self) -> int:
+        return sum(1 for result in self.results if result.status == "completed")
+
+    @property
+    def failed_models(self) -> int:
+        return sum(1 for result in self.results if result.status == "failed")
+
+    @property
+    def skipped_models(self) -> int:
+        return sum(1 for result in self.results if result.status == "skipped")
+
+    @property
+    def failed_model_keys(self) -> tuple[str, ...]:
+        return tuple(result.model_key for result in self.results if result.status == "failed")
+
+    @property
+    def failed_errors(self) -> dict[str, str]:
+        return {
+            result.model_key: str(result.error or "unknown error")
+            for result in self.results
+            if result.status == "failed"
+        }
+
+    @property
+    def run_ids(self) -> tuple[str, ...]:
+        return tuple(result.run_id for result in self.results if result.run_id)
+
+    @property
+    def has_failures(self) -> bool:
+        return self.failed_models > 0 or self.missing_requested_model_key
 
     @property
     def drift_rows(self) -> int:
@@ -86,6 +131,7 @@ class RefreshTarget:
 class TargetSelectionResult:
     targets: tuple[RefreshTarget, ...]
     debug_lines: tuple[str, ...] = ()
+    missing_requested_model_key: bool = False
 
 
 def _utc_now() -> pd.Timestamp:
@@ -501,8 +547,52 @@ def _failed_recently(state: MonitorRuntimeState, now: pd.Timestamp) -> bool:
     return backoff_until > now
 
 
-def _is_running(repository: ControlPlaneRepository, model_key: str, scope: str) -> bool:
-    return _get_latest_refresh_run(repository, model_key, scope, statuses=("running",)) is not None
+def _is_running(
+    repository: ControlPlaneRepository,
+    model_key: str,
+    scope: str | None = None,
+) -> bool:
+    if hasattr(repository, "has_running_refresh_run"):
+        return bool(repository.has_running_refresh_run(model_key))
+    if not hasattr(repository, "get_latest_refresh_run"):
+        return False
+    if _get_latest_refresh_run(repository, model_key, None, statuses=("running",)) is not None:
+        return True
+    if isinstance(repository, ControlPlaneRepository):
+        return False
+    scopes_to_check = (
+        (scope, *(candidate for candidate in _ALL_MONITOR_SCOPES if candidate != scope))
+        if scope
+        else _ALL_MONITOR_SCOPES
+    )
+    return any(
+        _get_latest_refresh_run(repository, model_key, candidate_scope, statuses=("running",))
+        is not None
+        for candidate_scope in scopes_to_check
+    )
+
+
+def _bootstrap_in_skip_cooldown(
+    state: MonitorRuntimeState | object | None,
+    now: pd.Timestamp,
+) -> bool:
+    if state is None:
+        return False
+    last_status = str(_safe_state_value(state, "last_run_status", "") or "").strip().lower()
+    if last_status != "skipped":
+        return False
+    next_due = _coerce_timestamp(_safe_state_value(state, "next_drift_due_at", None))
+    if next_due is None:
+        return False
+    return next_due > now
+
+
+def _bootstrap_sort_key(state: MonitorRuntimeState | object | None) -> tuple[int, float]:
+    last_status = str(_safe_state_value(state, "last_run_status", "") or "").strip().lower()
+    if last_status != "skipped":
+        return (0, 0.0)
+    last_completed = _coerce_timestamp(_safe_state_value(state, "last_run_completed_at", None))
+    return (1, last_completed.timestamp() if last_completed is not None else 0.0)
 
 
 def _safe_state_value(
@@ -560,16 +650,28 @@ def _select_targets(
         f"namespace={namespace} warehouse_id={warehouse_id}",
     ]
 
-    if model_key:
-        config = config_map.get(model_key)
+    cleaned_model_key = (model_key or "").strip()
+    if cleaned_model_key:
+        config = config_map.get(cleaned_model_key)
         if not config:
-            debug_lines.append(f"requested_model_key={model_key} outcome=missing_active_config")
-            return TargetSelectionResult(targets=(), debug_lines=tuple(debug_lines))
+            debug_lines.append(
+                f"requested_model_key={cleaned_model_key} outcome=missing_active_config"
+            )
+            return TargetSelectionResult(
+                targets=(),
+                debug_lines=tuple(debug_lines),
+                missing_requested_model_key=True,
+            )
         forced_scope = "bootstrap" if scope == "scheduler" else scope
-        if forced_scope == "scheduler":
-            forced_scope = "bootstrap"
+        if _is_running(repository, config.model_key):
+            debug_lines.append(
+                f"stage={forced_scope} model_key={cleaned_model_key} outcome=skipped "
+                "reason=run_already_running"
+            )
+            return TargetSelectionResult(targets=(), debug_lines=tuple(debug_lines))
         debug_lines.append(
-            f"stage={forced_scope} model_key={model_key} outcome=selected reason=explicit_target"
+            f"stage={forced_scope} model_key={cleaned_model_key} "
+            "outcome=selected reason=explicit_target"
         )
         return TargetSelectionResult(
             targets=(RefreshTarget(config=config, scope=forced_scope, scheduled_at=now),),
@@ -585,7 +687,7 @@ def _select_targets(
     selected_model_keys: set[str] = set()
 
     if scope in {"scheduler", "bootstrap"}:
-        pending_bootstraps = []
+        pending_bootstraps: list[tuple[tuple[int, float], RefreshTarget]] = []
         configured_bootstrap_limit = settings.max_bootstraps_per_run
         bootstrap_limit = _positive_selection_limit(
             configured_bootstrap_limit,
@@ -601,10 +703,10 @@ def _select_targets(
                     f"reason=bootstrap_already_completed bootstrap_status={bootstrap_status}"
                 )
                 continue
-            if _is_running(repository, config.model_key, "bootstrap"):
+            if _is_running(repository, config.model_key):
                 debug_lines.append(
                     f"stage=bootstrap model_key={config.model_key} outcome=skipped "
-                    f"reason=bootstrap_run_already_running"
+                    f"reason=run_already_running"
                 )
                 continue
             if _failed_recently(state, now):
@@ -614,10 +716,22 @@ def _select_targets(
                     f"reason=recent_failure_backoff backoff_until={backoff_until}"
                 )
                 continue
+            if _bootstrap_in_skip_cooldown(state, now):
+                next_due_at = str(_safe_state_value(state, "next_drift_due_at", "") or "")
+                debug_lines.append(
+                    f"stage=bootstrap model_key={config.model_key} outcome=skipped "
+                    f"reason=recent_skip_cooldown next_due_at={next_due_at}"
+                )
+                continue
             pending_bootstraps.append(
-                RefreshTarget(config=config, scope="bootstrap", scheduled_at=now)
+                (
+                    _bootstrap_sort_key(state),
+                    RefreshTarget(config=config, scope="bootstrap", scheduled_at=now),
+                )
             )
-        selected_bootstraps = pending_bootstraps[:bootstrap_limit]
+        pending_bootstraps.sort(key=lambda item: item[0])
+        ordered_bootstraps = [target for _, target in pending_bootstraps]
+        selected_bootstraps = ordered_bootstraps[:bootstrap_limit]
         targets.extend(selected_bootstraps)
         selected_model_keys.update(target.config.model_key for target in selected_bootstraps)
         for target in selected_bootstraps:
@@ -625,14 +739,14 @@ def _select_targets(
                 f"stage=bootstrap model_key={target.config.model_key} outcome=selected "
                 f"reason=pending_bootstrap"
             )
-        for target in pending_bootstraps[bootstrap_limit:]:
+        for target in ordered_bootstraps[bootstrap_limit:]:
             debug_lines.append(
                 f"stage=bootstrap model_key={target.config.model_key} outcome=skipped "
                 f"reason=max_bootstraps_per_run_reached configured_limit={configured_bootstrap_limit} "
                 f"effective_limit={bootstrap_limit}"
             )
         debug_lines.append(
-            f"stage=bootstrap candidates={len(pending_bootstraps)} selected={len(selected_bootstraps)} "
+            f"stage=bootstrap candidates={len(ordered_bootstraps)} selected={len(selected_bootstraps)} "
             f"configured_limit={configured_bootstrap_limit} effective_limit={bootstrap_limit}"
         )
         if scope == "bootstrap":
@@ -656,7 +770,7 @@ def _select_targets(
                 continue
             if not _is_due(state.next_drift_due_at, now):
                 continue
-            if _is_running(repository, config.model_key, "drift_quality"):
+            if _is_running(repository, config.model_key):
                 continue
             if _failed_recently(state, now):
                 continue
@@ -689,7 +803,7 @@ def _select_targets(
                 continue
             if not _is_due(state.next_performance_due_at, now):
                 continue
-            if _is_running(repository, config.model_key, "performance_repair"):
+            if _is_running(repository, config.model_key):
                 continue
             if _failed_recently(state, now):
                 continue
@@ -888,7 +1002,7 @@ def _load_persisted_daily_rows(
 def _get_latest_refresh_run(
     repository: ControlPlaneRepository,
     model_key: str,
-    scope: str,
+    scope: str | None = None,
     *,
     statuses: tuple[str, ...] | None = None,
 ) -> dict | None:
@@ -1038,12 +1152,22 @@ def _schedule_state_running(
     )
 
 
+def _failure_backoff_minutes(consecutive_failures: int) -> int:
+    base_minutes = max(int(settings.refresh_failure_backoff_minutes), 0)
+    if base_minutes == 0:
+        return 0
+    exponent = min(max(int(consecutive_failures), 1) - 1, 6)
+    return min(base_minutes * (2**exponent), MAX_FAILURE_BACKOFF_MINUTES)
+
+
 def _schedule_state_after_failure(
     state: MonitorRuntimeState,
     *,
     completed_at: pd.Timestamp,
     error_message: str,
 ) -> MonitorRuntimeState:
+    next_consecutive_failures = max(int(getattr(state, "consecutive_failures", 0) or 0), 0) + 1
+    backoff_minutes = _failure_backoff_minutes(next_consecutive_failures)
     return MonitorRuntimeState(
         model_key=state.model_key,
         bootstrap_status=state.bootstrap_status,
@@ -1056,15 +1180,37 @@ def _schedule_state_after_failure(
         last_run_error=error_message,
         last_run_started_at=state.last_run_started_at,
         last_run_completed_at=completed_at.isoformat(),
-        backoff_until=(
-            completed_at + timedelta(minutes=settings.refresh_failure_backoff_minutes)
-        ).isoformat(),
-        consecutive_failures=max(state.consecutive_failures, 0) + 1,
+        backoff_until=(completed_at + timedelta(minutes=backoff_minutes)).isoformat(),
+        consecutive_failures=next_consecutive_failures,
     )
 
 
+def _runtime_state_has_newer_run(
+    state: MonitorRuntimeState | object,
+    *,
+    stale_started_at: pd.Timestamp | None,
+    stale_cutoff: pd.Timestamp,
+) -> bool:
+    state_started_at = _coerce_timestamp(_safe_state_value(state, "last_run_started_at", None))
+    state_completed_at = _coerce_timestamp(_safe_state_value(state, "last_run_completed_at", None))
+    if stale_started_at is not None:
+        if state_started_at is not None and state_started_at > stale_started_at:
+            return True
+        if state_completed_at is not None and state_completed_at >= stale_started_at:
+            return True
+        return False
+    if state_started_at is not None and state_started_at >= stale_cutoff:
+        return True
+    if state_completed_at is not None and (
+        state_started_at is None or state_completed_at >= state_started_at
+    ):
+        return True
+    return False
+
+
 def _reconcile_stale_running_runs(repository: ControlPlaneRepository, now: pd.Timestamp) -> None:
-    stale_before = (now - timedelta(minutes=settings.refresh_stale_run_minutes)).isoformat()
+    stale_cutoff = now - timedelta(minutes=settings.refresh_stale_run_minutes)
+    stale_before = stale_cutoff.isoformat()
     stale_runs = _get_stale_running_refresh_runs(repository, stale_before)
     if not stale_runs:
         return
@@ -1082,6 +1228,19 @@ def _reconcile_stale_running_runs(repository: ControlPlaneRepository, now: pd.Ti
         )
         if state is None:
             continue
+        stale_started_at = _coerce_timestamp(row.get("started_at"))
+        if _runtime_state_has_newer_run(
+            state,
+            stale_started_at=stale_started_at,
+            stale_cutoff=stale_cutoff,
+        ):
+            logger.info(
+                "Skipping runtime-state overwrite for %s during stale-run cleanup of %s "
+                "because a newer run already updated monitor_runtime_state",
+                model_key,
+                run_id,
+            )
+            continue
         _upsert_runtime_state(
             repository,
             _schedule_state_after_failure(
@@ -1098,7 +1257,12 @@ def _unexpected_failure_result(target: RefreshTarget, error: Exception) -> Monit
         scope=target.scope,
         status="failed",
         counts=RefreshCounts(
-            models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
+            models=0,
+            drift_rows=0,
+            quality_rows=0,
+            performance_rows=0,
+            incident_rows=0,
+            failed_models=1,
         ),
         error=str(error),
     )
@@ -1287,6 +1451,7 @@ def _execute_target(
     running_state = _schedule_state_running(state, started_at=started_at)
     _upsert_runtime_state(repository, running_state)
 
+    published = False
     try:
         now = _utc_now()
         data_min_date, data_max_date = _get_source_date_range(repository, config)
@@ -1319,6 +1484,7 @@ def _execute_target(
                 counts=RefreshCounts(
                     models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
                 ),
+                run_id=run_id,
             )
 
         latest_date = pd.Timestamp(data_max_date)
@@ -1355,6 +1521,7 @@ def _execute_target(
                 counts=RefreshCounts(
                     models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
                 ),
+                run_id=run_id,
             )
 
         if target.scope == "bootstrap":
@@ -1406,6 +1573,19 @@ def _execute_target(
             if config.baseline.is_fixed and (range_start is None or range_end is None):
                 return _skip_no_due_windows()
 
+        include_drift_quality = target.scope != "performance_repair"
+        include_performance = target.scope != "drift_quality"
+        captured_label_watermark: str | None = None
+        if include_performance and config.has_labels:
+            # Capture the label watermark before loading source rows so labels
+            # arriving mid-run are still detected by the next performance repair.
+            captured_label_watermark = _get_label_watermark(
+                repository,
+                config,
+                start_date=range_start,
+                end_date=range_end,
+            )
+
         profile = _get_source_profile(
             repository, config, start_date=range_start, end_date=range_end
         )
@@ -1423,12 +1603,7 @@ def _execute_target(
         )
 
         if target.scope == "performance_repair":
-            latest_watermark = _get_label_watermark(
-                repository,
-                config,
-                start_date=range_start,
-                end_date=range_end,
-            )
+            latest_watermark = captured_label_watermark
             has_daily_label_rows = _has_daily_label_metric_rows(repository, config.model_key)
             needs_daily_label_backfill = _needs_daily_label_metric_backfill(
                 repository, config.model_key
@@ -1462,6 +1637,7 @@ def _execute_target(
                     counts=RefreshCounts(
                         models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
                     ),
+                    run_id=run_id,
                 )
 
         if not bounded_max_date or int(profile.get("total_rows", 0) or 0) <= 0:
@@ -1485,6 +1661,7 @@ def _execute_target(
                 counts=RefreshCounts(
                     models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
                 ),
+                run_id=run_id,
             )
 
         metadata_list = generate_window_metadata(
@@ -1546,10 +1723,9 @@ def _execute_target(
                 counts=RefreshCounts(
                     models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
                 ),
+                run_id=run_id,
             )
 
-        include_drift_quality = target.scope != "performance_repair"
-        include_performance = target.scope != "drift_quality"
         computed_at_text = _utc_now().isoformat(timespec="seconds")
         quality_rows = (
             build_quality_rows_from_profile(
@@ -1808,6 +1984,7 @@ def _execute_target(
                 counts=RefreshCounts(
                     models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
                 ),
+                run_id=run_id,
             )
 
         generation_id = run_id
@@ -1829,17 +2006,68 @@ def _execute_target(
             generation_id=generation_id,
             publish=True,
         )
-        prune_generations = getattr(repository, "prune_published_generations", None)
-        if callable(prune_generations):
-            try:
-                prune_generations(config.model_key, keep=2)
-            except Exception as error:
-                logger.warning(
-                    "Failed to prune older published generations for %s: %s",
-                    config.model_key,
-                    error,
-                )
+        published = True
+    except Exception as error:
+        if published:
+            raise
         completed_at = _utc_now()
+        error_text = str(error)
+        if run_id:
+            try:
+                repository.complete_refresh_run(run_id, status="failed", error_message=error_text)
+            except Exception as bookkeeping_error:
+                logger.warning(
+                    "Failed to record failed refresh run %s for %s: %s",
+                    run_id,
+                    config.model_key,
+                    bookkeeping_error,
+                )
+        try:
+            failure_state = _schedule_state_after_failure(
+                running_state,
+                completed_at=completed_at,
+                error_message=error_text,
+            )
+            _upsert_runtime_state(repository, failure_state)
+        except Exception as bookkeeping_error:
+            logger.warning(
+                "Failed to update monitor runtime state after failure of %s for %s: %s",
+                run_id,
+                config.model_key,
+                bookkeeping_error,
+            )
+        return MonitorRefreshResult(
+            model_key=config.model_key,
+            scope=target.scope,
+            status="failed",
+            counts=RefreshCounts(
+                models=0,
+                drift_rows=0,
+                quality_rows=0,
+                performance_rows=0,
+                incident_rows=0,
+                failed_models=1,
+            ),
+            error=error_text,
+            run_id=run_id,
+        )
+
+    post_publish_errors: list[str] = []
+    prune_generations = getattr(repository, "prune_published_generations", None)
+    if callable(prune_generations):
+        try:
+            prune_generations(config.model_key, keep=2)
+        except Exception as error:
+            logger.warning(
+                "Failed to prune older published generations for %s after publish of %s: %s",
+                config.model_key,
+                run_id,
+                error,
+            )
+            post_publish_errors.append(f"prune_published_generations: {error}")
+
+    completed_at = _utc_now()
+    try:
         _upsert_runtime_state(
             repository,
             _schedule_state_after_success(
@@ -1848,52 +2076,82 @@ def _execute_target(
                 scope=target.scope,
                 completed_at=completed_at,
                 label_watermark=(
-                    _get_label_watermark(
-                        repository,
-                        config,
-                        start_date=range_start,
-                        end_date=range_end,
-                    )
-                    if include_performance and config.has_labels
-                    else None
+                    captured_label_watermark if include_performance and config.has_labels else None
                 ),
             ),
         )
-        return MonitorRefreshResult(
-            model_key=config.model_key,
-            scope=target.scope,
-            status="completed",
-            counts=RefreshCounts(
-                models=1,
-                drift_rows=len(result.drift_rows),
-                quality_rows=len(result.quality_rows),
-                performance_rows=len(result.performance_rows),
-                incident_rows=len(result.incident_rows),
-            ),
-        )
     except Exception as error:
-        completed_at = _utc_now()
-        error_text = str(error)
-        try:
-            if run_id:
-                repository.complete_refresh_run(run_id, status="failed", error_message=error_text)
-            failure_state = _schedule_state_after_failure(
-                _schedule_state_running(state, started_at=started_at),
-                completed_at=completed_at,
-                error_message=error_text,
-            )
-            _upsert_runtime_state(repository, failure_state)
-        except Exception:
-            raise
-        return MonitorRefreshResult(
-            model_key=config.model_key,
-            scope=target.scope,
-            status="failed",
-            counts=RefreshCounts(
-                models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
-            ),
-            error=error_text,
+        logger.warning(
+            "Failed to update monitor runtime state for %s after publish of %s: %s",
+            config.model_key,
+            run_id,
+            error,
         )
+        post_publish_errors.append(f"upsert_monitor_runtime_state: {error}")
+
+    return MonitorRefreshResult(
+        model_key=config.model_key,
+        scope=target.scope,
+        status="completed",
+        counts=RefreshCounts(
+            models=1,
+            drift_rows=len(result.drift_rows),
+            quality_rows=len(result.quality_rows),
+            performance_rows=len(result.performance_rows),
+            incident_rows=len(result.incident_rows),
+        ),
+        run_id=run_id,
+        post_publish_errors=tuple(post_publish_errors),
+    )
+
+
+def _close_worker_repository(
+    parent_repository: ControlPlaneRepository,
+    worker_repository: ControlPlaneRepository,
+) -> None:
+    if worker_repository is parent_repository:
+        return
+    parent_warehouse = getattr(parent_repository, "_warehouse", None)
+    worker_warehouse = getattr(worker_repository, "_warehouse", None)
+    if worker_warehouse is None or worker_warehouse is parent_warehouse:
+        return
+    close_fn = getattr(worker_warehouse, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception as error:
+            logger.warning("Failed to close worker warehouse connection: %s", error)
+
+
+def _execute_worker_target(
+    parent_repository: ControlPlaneRepository,
+    worker_repository: ControlPlaneRepository,
+    target: RefreshTarget,
+    *,
+    requested_mode: str,
+) -> MonitorRefreshResult:
+    try:
+        return _execute_target(worker_repository, target, requested_mode=requested_mode)
+    finally:
+        _close_worker_repository(parent_repository, worker_repository)
+
+
+def _sync_batch_read_model(
+    repository: ControlPlaneRepository,
+    *,
+    already_synced_on_publish: bool = False,
+) -> tuple[str, ...]:
+    if already_synced_on_publish:
+        return ()
+    sync_read_model = getattr(repository, "_sync_read_model", None)
+    if not callable(sync_read_model):
+        return ()
+    try:
+        sync_read_model()
+    except Exception as error:
+        logger.warning("Failed to sync read model after refresh cycle: %s", error)
+        return (f"read_model_sync: {error}",)
+    return ()
 
 
 def run_refresh_cycle(
@@ -1906,7 +2164,8 @@ def run_refresh_cycle(
     configs = repository.list_monitor_configs(status="active")
     selection = _select_targets(repository, configs, model_key=model_key, scope=scope)
     targets = list(selection.targets)
-    if scope == "bootstrap" or model_key or not targets:
+    cleaned_model_key = (model_key or "").strip()
+    if scope == "bootstrap" or cleaned_model_key or not targets:
         _emit_selection_debug_lines(selection.debug_lines)
 
     max_workers = max(1, settings.max_parallel_refresh_workers)
@@ -1923,31 +2182,61 @@ def run_refresh_cycle(
                 results.append(_execute_target(repository, target, requested_mode=mode))
             except Exception as error:
                 results.append(_unexpected_failure_result(target, error))
-        batch = RefreshBatchResult(
-            requested_scope=scope, requested_mode=mode, results=tuple(results)
+        already_synced_on_publish = (
+            isinstance(repository, ControlPlaneRepository)
+            and type(repository).complete_refresh_run is ControlPlaneRepository.complete_refresh_run
         )
-        sync_read_model = getattr(repository, "_sync_read_model", None)
-        if callable(sync_read_model) and batch.models > 0:
-            sync_read_model()
-        return batch
+        batch_post_publish_errors = (
+            _sync_batch_read_model(
+                repository,
+                already_synced_on_publish=already_synced_on_publish,
+            )
+            if any(result.counts.models > 0 for result in results)
+            else ()
+        )
+        return RefreshBatchResult(
+            requested_scope=scope,
+            requested_mode=mode,
+            results=tuple(results),
+            requested_model_key=cleaned_model_key,
+            missing_requested_model_key=selection.missing_requested_model_key,
+            post_publish_errors=batch_post_publish_errors,
+        )
 
     worker_count = min(max_workers, len(targets))
     with ThreadPoolExecutor(
         max_workers=worker_count, thread_name_prefix="model-landscape-refresh"
     ) as executor:
-        future_map = {
-            executor.submit(
-                _execute_target, repository.fork_for_worker(), target, requested_mode=mode
-            ): target
-            for target in targets
-        }
+        future_map = {}
+        for target in targets:
+            worker_repository = repository.fork_for_worker()
+            try:
+                future = executor.submit(
+                    _execute_worker_target,
+                    repository,
+                    worker_repository,
+                    target,
+                    requested_mode=mode,
+                )
+            except Exception:
+                _close_worker_repository(repository, worker_repository)
+                raise
+            future_map[future] = target
         for future in as_completed(future_map):
             try:
                 results.append(future.result())
             except Exception as error:
                 results.append(_unexpected_failure_result(future_map[future], error))
-    sync_read_model = getattr(repository, "_sync_read_model", None)
-    batch = RefreshBatchResult(requested_scope=scope, requested_mode=mode, results=tuple(results))
-    if callable(sync_read_model) and batch.models > 0:
-        sync_read_model()
-    return batch
+    batch_post_publish_errors = (
+        _sync_batch_read_model(repository)
+        if any(result.counts.models > 0 for result in results)
+        else ()
+    )
+    return RefreshBatchResult(
+        requested_scope=scope,
+        requested_mode=mode,
+        results=tuple(results),
+        requested_model_key=cleaned_model_key,
+        missing_requested_model_key=selection.missing_requested_model_key,
+        post_publish_errors=batch_post_publish_errors,
+    )

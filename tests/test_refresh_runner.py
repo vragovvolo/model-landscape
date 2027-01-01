@@ -9,7 +9,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 import pandas as pd
+import pytest
 
+from model_landscape.config import settings
 from model_landscape.domain.models import (
     BaselinePolicy,
     InferenceContract,
@@ -17,6 +19,7 @@ from model_landscape.domain.models import (
     MonitorRuntimeState,
     RefreshResult,
 )
+from model_landscape.services import refresh_runner as refresh_runner_module
 from model_landscape.services.refresh_runner import (
     MonitorRefreshResult,
     RefreshBatchResult,
@@ -25,9 +28,11 @@ from model_landscape.services.refresh_runner import (
     _coerce_timestamp,
     _drift_cadence_delta,
     _failed_recently,
+    _failure_backoff_minutes,
     _is_due,
     _performance_cadence_delta,
     _performance_repair_days,
+    _reconcile_stale_running_runs,
     _schedule_state_after_failure,
     _schedule_state_after_success,
     run_refresh_cycle,
@@ -524,3 +529,473 @@ class TestDailyFactTablePersistence:
         assert written.drift_rows == []
         assert written.performance_rows == []
         assert len(written.daily_label_metric_rows) == 4
+
+
+# ---------------------------------------------------------------------------
+# Pre-read watermark, post-publish isolation, concurrency & scheduling guards
+# ---------------------------------------------------------------------------
+
+
+def _labeled_bootstrap_config(model_key: str = "fraud_labeled") -> MonitorConfig:
+    return MonitorConfig(
+        model_key=model_key,
+        display_name=model_key,
+        source_table="catalog.schema.inference",
+        contract=InferenceContract(
+            timestamp_col="event_ts",
+            prediction_col="prediction",
+            label_col="label",
+            feature_columns=("amount",),
+        ),
+        baseline=BaselinePolicy(kind="rolling", n_days=2),
+        problem_type="classification",
+        performance_cadence_preset="daily_7d_repair",
+    )
+
+
+class TestPublicationIsolationAndWatermarkCapture:
+    def test_watermark_is_captured_before_loading_source_data(self) -> None:
+        config = _labeled_bootstrap_config()
+        events: list[str] = []
+
+        class _OrderTrackingRepo(_RecordingDailyFactRepository):
+            def __init__(self) -> None:
+                super().__init__(config, _four_day_classification_frame())
+                self.watermark_calls = 0
+
+            def get_source_date_range(self, cfg: MonitorConfig) -> tuple[str | None, str | None]:
+                del cfg
+                return "2026-01-01", "2026-01-04"
+
+            def get_label_watermark(
+                self,
+                cfg: MonitorConfig,
+                *,
+                start_date: str | None = None,
+                end_date: str | None = None,
+            ) -> str | None:
+                del cfg, start_date, end_date
+                self.watermark_calls += 1
+                events.append("get_label_watermark")
+                return f"2026-01-04T01:00:00|{self.watermark_calls * 100}"
+
+            def load_monitor_frame(self, *args, **kwargs) -> pd.DataFrame:
+                events.append("load_monitor_frame")
+                return super().load_monitor_frame(*args, **kwargs)
+
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> None:
+                events.append(f"complete:{kwargs.get('status')}:{kwargs.get('publish', False)}")
+                super().complete_refresh_run(run_id, **kwargs)
+
+        repo = _OrderTrackingRepo()
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.models == 1
+        assert batch.failed_models == 0
+        assert repo.watermark_calls == 1
+        assert events.index("get_label_watermark") < events.index("load_monitor_frame")
+        assert events.index("get_label_watermark") < events.index("complete:completed:True")
+        assert repo.runtime_state is not None
+        assert repo.runtime_state.last_label_watermark == "2026-01-04T01:00:00|100"
+
+    def test_watermark_failure_before_publish_marks_run_failed_once_without_publishing(
+        self,
+    ) -> None:
+        config = _labeled_bootstrap_config()
+
+        class _FailingWatermarkRepo(_RecordingDailyFactRepository):
+            def get_source_date_range(self, cfg: MonitorConfig) -> tuple[str | None, str | None]:
+                del cfg
+                return "2026-01-01", "2026-01-04"
+
+            def get_label_watermark(self, *args, **kwargs) -> str | None:
+                del args, kwargs
+                raise RuntimeError("label table temporarily unavailable")
+
+        repo = _FailingWatermarkRepo(config, _four_day_classification_frame())
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.models == 0
+        assert batch.failed_models == 1
+        assert batch.failed_model_keys == (config.model_key,)
+        assert repo.replaced_results == []
+        assert len(repo.completed_runs) == 1
+        assert repo.completed_runs[0]["status"] == "failed"
+        assert repo.completed_runs[0].get("publish", False) is False
+        assert "label table temporarily unavailable" in str(repo.completed_runs[0]["error_message"])
+
+    @pytest.mark.parametrize(
+        "failing_step",
+        [
+            "upsert_monitor_runtime_state",
+            "prune_published_generations",
+            "_sync_read_model",
+        ],
+    )
+    def test_post_publish_bookkeeping_failure_never_marks_published_run_failed(
+        self, failing_step: str
+    ) -> None:
+        config = _labeled_bootstrap_config()
+
+        class _PostPublishFailureRepo(_RecordingDailyFactRepository):
+            def __init__(self) -> None:
+                super().__init__(config, _four_day_classification_frame())
+                self._published_seen = False
+
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> None:
+                if kwargs.get("publish"):
+                    self._published_seen = True
+                super().complete_refresh_run(run_id, **kwargs)
+
+            def upsert_monitor_runtime_state(self, state: MonitorRuntimeState) -> None:
+                if failing_step == "upsert_monitor_runtime_state" and self._published_seen:
+                    raise RuntimeError("runtime state warehouse timeout")
+                super().upsert_monitor_runtime_state(state)
+
+            def prune_published_generations(self, model_key: str, *, keep: int = 2) -> None:
+                del model_key, keep
+                if failing_step == "prune_published_generations":
+                    raise RuntimeError("prune lock conflict")
+
+            def _sync_read_model(self) -> None:
+                if failing_step == "_sync_read_model":
+                    raise RuntimeError("lakebase unavailable")
+
+        repo = _PostPublishFailureRepo()
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.models == 1
+        assert batch.succeeded_models == 1
+        assert batch.failed_models == 0
+        assert len(repo.completed_runs) == 1
+        assert repo.completed_runs[0]["status"] == "completed"
+        assert repo.completed_runs[0]["publish"] is True
+        all_post_publish_errors = (
+            *batch.results[0].post_publish_errors,
+            *batch.post_publish_errors,
+        )
+        assert any(all_post_publish_errors)
+
+    def test_failure_bookkeeping_error_preserves_original_root_cause_and_run_id(self) -> None:
+        config = _labeled_bootstrap_config()
+
+        class _DoubleFailureRepo(_RecordingDailyFactRepository):
+            def get_source_date_range(self, cfg: MonitorConfig) -> tuple[str | None, str | None]:
+                del cfg
+                raise RuntimeError("original source read failure")
+
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> None:
+                del run_id, kwargs
+                raise RuntimeError("secondary complete_refresh_run error")
+
+            def upsert_monitor_runtime_state(self, state: MonitorRuntimeState) -> None:
+                if state.last_run_status == "failed":
+                    raise RuntimeError("secondary runtime_state error")
+                super().upsert_monitor_runtime_state(state)
+
+        repo = _DoubleFailureRepo(config, _four_day_classification_frame())
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.failed_models == 1
+        assert batch.results[0].status == "failed"
+        assert batch.results[0].run_id == "run-1"
+        assert batch.results[0].error == "original source read failure"
+
+
+class TestExponentialBackoff:
+    def test_backoff_grows_exponentially_and_caps_at_24_hours(self) -> None:
+        original = settings.refresh_failure_backoff_minutes
+        object.__setattr__(settings, "refresh_failure_backoff_minutes", 30)
+        try:
+            assert _failure_backoff_minutes(1) == 30
+            assert _failure_backoff_minutes(2) == 60
+            assert _failure_backoff_minutes(3) == 120
+            assert _failure_backoff_minutes(4) == 240
+            assert _failure_backoff_minutes(5) == 480
+            assert _failure_backoff_minutes(6) == 960
+            assert _failure_backoff_minutes(7) == 1440
+            assert _failure_backoff_minutes(10) == 1440
+
+            completed = pd.Timestamp("2026-01-15T12:00:00", tz="UTC")
+            first = _schedule_state_after_failure(
+                _make_state(consecutive_failures=0),
+                completed_at=completed,
+                error_message="err1",
+            )
+            second = _schedule_state_after_failure(
+                first,
+                completed_at=completed,
+                error_message="err2",
+            )
+            third = _schedule_state_after_failure(
+                second,
+                completed_at=completed,
+                error_message="err3",
+            )
+            assert first.backoff_until == "2026-01-15T12:30:00+00:00"
+            assert second.backoff_until == "2026-01-15T13:00:00+00:00"
+            assert third.backoff_until == "2026-01-15T14:00:00+00:00"
+        finally:
+            object.__setattr__(settings, "refresh_failure_backoff_minutes", original)
+
+
+class TestConcurrencyAndSchedulingGuards:
+    def test_running_check_blocks_overlapping_run_across_all_scopes(self, monkeypatch) -> None:
+        now = pd.Timestamp("2026-01-20T12:00:00", tz="UTC")
+        monkeypatch.setattr(refresh_runner_module, "_utc_now", lambda: now)
+        config = _labeled_bootstrap_config("shared_model")
+        state = MonitorRuntimeState(
+            model_key="shared_model",
+            bootstrap_status="completed",
+            next_drift_due_at="2026-01-20T10:00:00+00:00",
+            next_performance_due_at="2026-01-20T10:00:00+00:00",
+        )
+
+        class _CrossScopeRunningRepo(_RecordingDailyFactRepository):
+            def get_latest_refresh_run(
+                self,
+                model_key: str,
+                scope: str | None = None,
+                statuses: tuple[str, ...] | None = None,
+            ) -> dict[str, object] | None:
+                if (
+                    model_key == "shared_model"
+                    and statuses == ("running",)
+                    and scope in (None, "drift_quality")
+                ):
+                    return {"run_id": "active-drift-run", "scope": "drift_quality"}
+                return None
+
+        repo = _CrossScopeRunningRepo(
+            config,
+            _four_day_classification_frame(),
+            runtime_state=state,
+        )
+
+        perf_batch = run_refresh_cycle(repo, scope="performance_repair")  # type: ignore[arg-type]
+        explicit_batch = run_refresh_cycle(
+            repo,
+            model_key="shared_model",
+            scope="bootstrap",
+        )  # type: ignore[arg-type]
+
+        assert perf_batch.selected_models == 0
+        assert explicit_batch.selected_models == 0
+        assert explicit_batch.missing_requested_model_key is False
+        assert repo.completed_runs == []
+
+    def test_empty_pending_bootstraps_do_not_starve_sixth_healthy_monitor(
+        self, monkeypatch
+    ) -> None:
+        now_box = {"now": pd.Timestamp("2026-01-20T12:00:00", tz="UTC")}
+        monkeypatch.setattr(refresh_runner_module, "_utc_now", lambda: now_box["now"])
+
+        configs = [_labeled_bootstrap_config(f"empty_monitor_{index}") for index in range(1, 6)]
+        configs.append(_labeled_bootstrap_config("healthy_monitor_6"))
+        healthy_frame = _four_day_classification_frame()
+        empty_frame = pd.DataFrame(columns=["event_ts", "prediction", "label", "amount"])
+
+        class _StarvationRepo:
+            def __init__(self) -> None:
+                self.states: dict[str, MonitorRuntimeState] = {}
+                self.replaced: list[str] = []
+                self._counter = 0
+
+            def list_monitor_configs(self, status: str = "active") -> list[MonitorConfig]:
+                assert status == "active"
+                return list(configs)
+
+            def list_monitor_runtime_states(
+                self, model_keys: list[str]
+            ) -> dict[str, MonitorRuntimeState]:
+                return {key: self.states[key] for key in model_keys if key in self.states}
+
+            def get_monitor_runtime_state(self, model_key: str) -> MonitorRuntimeState | None:
+                return self.states.get(model_key)
+
+            def upsert_monitor_runtime_state(self, state: MonitorRuntimeState) -> None:
+                self.states[state.model_key] = state
+
+            def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
+                del model_key
+                return set()
+
+            def get_current_incident_state(
+                self, model_key: str
+            ) -> dict[tuple[str, str, str], dict[str, object]]:
+                del model_key
+                return {}
+
+            def load_monitor_frame(self, config: MonitorConfig, **kwargs) -> pd.DataFrame:
+                del kwargs
+                if config.model_key.startswith("healthy_monitor_"):
+                    return healthy_frame.copy()
+                return empty_frame
+
+            def start_refresh_run(self, **kwargs: object) -> str:
+                del kwargs
+                self._counter += 1
+                return f"run-{self._counter}"
+
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> None:
+                del run_id, kwargs
+
+            def replace_all_refresh_results(
+                self, model_key: str, result: RefreshResult, source_run_id: str | None = None
+            ) -> None:
+                del result, source_run_id
+                self.replaced.append(model_key)
+
+            def append_refresh_result(
+                self, model_key: str, result: RefreshResult, source_run_id: str | None = None
+            ) -> None:
+                del model_key, result, source_run_id
+
+        repo = _StarvationRepo()
+        original_limit = settings.max_bootstraps_per_run
+        object.__setattr__(settings, "max_bootstraps_per_run", 5)
+        try:
+            # First run skips the 5 empty monitors and puts them in cooldown.
+            first_batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+            assert first_batch.selected_models == 5
+            assert first_batch.skipped_models == 5
+            assert repo.replaced == []
+
+            # Next run within the 1h cooldown skips all 5 empty monitors and bootstraps monitor 6.
+            now_box["now"] = pd.Timestamp("2026-01-20T12:30:00", tz="UTC")
+            second_batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+            assert [r.model_key for r in second_batch.results] == ["healthy_monitor_6"]
+            assert second_batch.succeeded_models == 1
+            assert repo.replaced == ["healthy_monitor_6"]
+
+            # Even after the 1h cooldown expires on the next hourly cron, a newly onboarded
+            # monitor jumps ahead of previously skipped empty monitors.
+            configs.append(_labeled_bootstrap_config("healthy_monitor_7"))
+            now_box["now"] = pd.Timestamp("2026-01-20T13:05:00", tz="UTC")
+            third_batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+            selected_keys = [r.model_key for r in third_batch.results]
+            assert "healthy_monitor_7" in selected_keys
+        finally:
+            object.__setattr__(settings, "max_bootstraps_per_run", original_limit)
+
+    def test_stale_run_cleanup_does_not_overwrite_newer_runtime_state(self) -> None:
+        now = pd.Timestamp("2026-01-20T12:00:00", tz="UTC")
+        newer_state = MonitorRuntimeState(
+            model_key="fresh_model",
+            bootstrap_status="completed",
+            last_run_status="completed",
+            last_run_started_at="2026-01-20T11:00:00+00:00",
+            last_run_completed_at="2026-01-20T11:05:00+00:00",
+            consecutive_failures=0,
+        )
+
+        class _StaleGuardRepo:
+            def __init__(self) -> None:
+                self.completed_runs: list[dict[str, object]] = []
+                self.upserted_states: list[MonitorRuntimeState] = []
+
+            def get_stale_running_refresh_runs(
+                self, started_before: str
+            ) -> list[dict[str, object]]:
+                assert started_before
+                return [
+                    {
+                        "run_id": "old-stale-run",
+                        "model_key": "fresh_model",
+                        "started_at": "2026-01-20T04:00:00+00:00",
+                    }
+                ]
+
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> None:
+                self.completed_runs.append({"run_id": run_id, **kwargs})
+
+            def get_monitor_runtime_state(self, model_key: str) -> MonitorRuntimeState | None:
+                assert model_key == "fresh_model"
+                return newer_state
+
+            def upsert_monitor_runtime_state(self, state: MonitorRuntimeState) -> None:
+                self.upserted_states.append(state)
+
+        repo = _StaleGuardRepo()
+        _reconcile_stale_running_runs(repo, now)  # type: ignore[arg-type]
+
+        assert len(repo.completed_runs) == 1
+        assert repo.completed_runs[0]["run_id"] == "old-stale-run"
+        assert repo.completed_runs[0]["status"] == "failed"
+        assert repo.upserted_states == []
+
+    def test_parallel_workers_close_forked_warehouse_on_success_and_failure(
+        self, monkeypatch
+    ) -> None:
+        configs = [
+            _labeled_bootstrap_config("worker_ok"),
+            _labeled_bootstrap_config("worker_fail"),
+        ]
+        closed_warehouses: list[str] = []
+
+        class _ClosableWarehouse:
+            def __init__(self, label: str) -> None:
+                self.label = label
+
+            def close(self) -> None:
+                closed_warehouses.append(self.label)
+
+        class _ParentRepo:
+            def __init__(self) -> None:
+                self._warehouse = _ClosableWarehouse("parent")
+                self._fork_count = 0
+
+            def list_monitor_configs(self, status: str = "active") -> list[MonitorConfig]:
+                assert status == "active"
+                return list(configs)
+
+            def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
+                del model_key
+                return set()
+
+            def fork_for_worker(self):
+                self._fork_count += 1
+                worker = _ParentRepo()
+                worker._warehouse = _ClosableWarehouse(f"worker-{self._fork_count}")
+                return worker
+
+        def _fake_execute(worker_repo, target, *, requested_mode: str) -> MonitorRefreshResult:
+            del worker_repo, requested_mode
+            if target.config.model_key == "worker_fail":
+                raise RuntimeError("worker crashed")
+            return MonitorRefreshResult(
+                model_key=target.config.model_key,
+                scope=target.scope,
+                status="completed",
+                counts=RefreshCounts(
+                    models=1, drift_rows=1, quality_rows=0, performance_rows=0, incident_rows=0
+                ),
+                run_id="run-ok",
+            )
+
+        monkeypatch.setattr(refresh_runner_module, "_execute_target", _fake_execute)
+        original_workers = settings.max_parallel_refresh_workers
+        object.__setattr__(settings, "max_parallel_refresh_workers", 2)
+        try:
+            batch = run_refresh_cycle(_ParentRepo(), scope="bootstrap")  # type: ignore[arg-type]
+        finally:
+            object.__setattr__(settings, "max_parallel_refresh_workers", original_workers)
+
+        assert batch.succeeded_models == 1
+        assert batch.failed_models == 1
+        assert sorted(closed_warehouses) == ["worker-1", "worker-2"]
+        assert "parent" not in closed_warehouses
+
+    def test_explicit_missing_model_key_marks_batch_as_missing_target(self) -> None:
+        config = _labeled_bootstrap_config("existing_model")
+        repo = _RecordingDailyFactRepository(config, _four_day_classification_frame())
+
+        batch = run_refresh_cycle(
+            repo,
+            model_key="nonexistent_model",
+            scope="bootstrap",
+        )  # type: ignore[arg-type]
+
+        assert batch.selected_models == 0
+        assert batch.missing_requested_model_key is True
+        assert batch.has_failures is True

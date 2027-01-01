@@ -1071,7 +1071,7 @@ def test_spark_refresh_repository_replace_all_refresh_results_uses_spark_table_w
     assert table_names.daily_quality_profiles in appended_tables
     assert table_names.daily_label_metrics in appended_tables
     assert repository.rewritten == ["payments_risk_v1"]
-    assert repository.synced is True
+    assert repository.synced is False
     assert repository.replaced_bin_specs == [("payments_risk_v1", {"amount": (0.0, 10.0, 20.0)})]
 
 
@@ -1204,7 +1204,7 @@ def test_spark_refresh_repository_append_refresh_result_clears_recovered_inciden
         table_name == table_names.daily_quality_profiles for table_name, _ in repository.appended
     )
     assert repository.rewritten == ["payments_risk_v1"]
-    assert repository.synced is True
+    assert repository.synced is False
     assert repository.replaced_bin_specs == [("payments_risk_v1", {"amount": (0.0, 2.0, 4.0)})]
 
 
@@ -1828,3 +1828,103 @@ def test_spark_append_refresh_result_incident_and_class_profile_deletes(monkeypa
     )
 
     assert not any(table == table_names.incidents for table, _ in gap_deleted)
+
+
+def test_spark_prune_published_generations_excludes_running_and_newer_published_runs() -> None:
+    spark = _spark()
+    table_names = TableNames(catalog="main", schema="default")
+    refresh_runs_df = spark.createDataFrame(
+        [
+            {
+                "run_id": "gen-2",
+                "model_key": "payments_risk_v1",
+                "status": "completed",
+                "generation_id": "gen-2",
+                "published_at": "2026-01-21T00:05:00+00:00",
+                "completed_at": "2026-01-21T00:05:00+00:00",
+                "started_at": "2026-01-21T00:00:00+00:00",
+            },
+            {
+                "run_id": "gen-1",
+                "model_key": "payments_risk_v1",
+                "status": "completed",
+                "generation_id": "gen-1",
+                "published_at": "2026-01-20T00:05:00+00:00",
+                "completed_at": "2026-01-20T00:05:00+00:00",
+                "started_at": "2026-01-20T00:00:00+00:00",
+            },
+            {
+                "run_id": "run-active-inflight",
+                "model_key": "payments_risk_v1",
+                "status": "running",
+                "generation_id": "",
+                "published_at": None,
+                "completed_at": None,
+                "started_at": "2026-01-21T01:00:00+00:00",
+            },
+        ]
+    )
+    repository = RecordingSparkPersistenceRepository(
+        spark=spark,
+        table_names=table_names,
+        table_frames={table_names.refresh_runs: refresh_runs_df},
+    )
+
+    repository.prune_published_generations("payments_risk_v1", keep=0)
+
+    assert len(repository.deleted) == len(
+        repository._generation_scoped_tables(include_quality_metrics=True)
+    )
+    for _, predicate in repository.deleted:
+        assert "'gen-2'" in predicate
+        assert "'run-active-inflight'" in predicate
+        assert "'gen-1'" not in predicate
+        assert "active_runs.status = 'running'" in predicate
+        assert "active_runs.run_id = _t.source_run_id" in predicate
+        assert "= COALESCE(_t.source_run_id" not in predicate
+        assert "newer_published.generation_id = _t.source_run_id" in predicate
+        assert (
+            "newer_published.published_at >= CAST('2026-01-21T00:05:00+00:00' AS TIMESTAMP)"
+            in predicate
+        )
+
+    repository.deleted.clear()
+    repository.prune_published_generations("payments_risk_v1", keep=2)
+    _, keep2_predicate = repository.deleted[0]
+    assert "'gen-2'" in keep2_predicate
+    assert "'gen-1'" in keep2_predicate
+    assert (
+        "newer_published.published_at >= CAST('2026-01-20T00:05:00+00:00' AS TIMESTAMP)"
+        in keep2_predicate
+    )
+
+
+def test_spark_complete_refresh_run_syncs_read_model_only_on_publish() -> None:
+    spark = _spark()
+    table_names = TableNames(catalog="main", schema="default")
+
+    class _ExecWarehouse(DummyWarehouse):
+        def __init__(self) -> None:
+            super().__init__(spark)
+            self.executed_params: list[tuple[str, tuple]] = []
+
+        def execute_params(self, sql: str, params: tuple) -> None:
+            self.executed_params.append((sql, params))
+
+    repository = RecordingSparkAppendRepository(spark=spark, table_names=table_names)
+    repository._warehouse = _ExecWarehouse()  # type: ignore[assignment]
+
+    repository.replace_all_refresh_results(
+        "payments_risk_v1",
+        RefreshResult(drift_rows=[], quality_rows=[], performance_rows=[], incident_rows=[]),
+        source_run_id="gen-staged",
+    )
+    assert repository.synced is False
+
+    repository.complete_refresh_run(
+        "gen-staged",
+        status="completed",
+        generation_id="gen-staged",
+        publish=True,
+    )
+    assert repository.synced is True
