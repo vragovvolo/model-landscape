@@ -10,15 +10,22 @@ from sklearn.metrics import classification_report as sk_classification_report
 
 from model_landscape.lens._plotly_theme import lens_layout
 from model_landscape.lens._quickfn import quickfn
-from model_landscape.lens.classifier._utils import class_labels, predict_labels
+from model_landscape.lens.classifier._utils import class_labels, predict_labels, squeeze_1d
 
 _METRICS = ("precision", "recall", "f1-score")
 
 
 def _build(y_true: Any, y_pred: Any, classes: list[Any], **layout: Any) -> tuple:
+    y_true_1d = squeeze_1d(y_true)
+    y_pred_1d = squeeze_1d(y_pred)
     label_strs = [str(c) for c in classes]
     report = sk_classification_report(
-        y_true, y_pred, labels=classes, target_names=label_strs, output_dict=True, zero_division=0
+        y_true_1d,
+        y_pred_1d,
+        labels=classes,
+        target_names=label_strs,
+        output_dict=True,
+        zero_division=0,
     )
 
     rows = []
@@ -88,9 +95,11 @@ def _from_predictions(
     **layout: Any,
 ) -> tuple:
     """Classification report from pre-computed predictions."""
+    y_true_1d = squeeze_1d(y_true)
+    y_pred_1d = squeeze_1d(y_pred)
     if classes is None:
-        classes = sorted(set(np.asarray(y_true).tolist()) | set(np.asarray(y_pred).tolist()))
-    return _build(y_true, y_pred, classes, **layout)
+        classes = sorted(set(y_true_1d.tolist()) | set(y_pred_1d.tolist()))
+    return _build(y_true_1d, y_pred_1d, classes, **layout)
 
 
 classification_report.from_predictions = _from_predictions

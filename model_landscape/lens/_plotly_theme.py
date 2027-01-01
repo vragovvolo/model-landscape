@@ -24,6 +24,17 @@ LENS_GRID_COLOR = "#E5E7EB"
 LENS_PAPER_BG = "white"
 
 
+def hex_to_rgba(hex_color: str, alpha: float) -> str:
+    """Convert a 6-digit hex color like ``#FF3621`` to an ``rgba(...)`` string."""
+    cleaned = hex_color.lstrip("#")
+    if len(cleaned) != 6:
+        raise ValueError(f"Expected 6-digit hex color, got {hex_color!r}")
+    r = int(cleaned[0:2], 16)
+    g = int(cleaned[2:4], 16)
+    b = int(cleaned[4:6], 16)
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
 def lens_layout(
     title: str | None = None,
     *,

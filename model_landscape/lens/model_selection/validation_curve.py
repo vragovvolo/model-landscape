@@ -8,17 +8,26 @@ import numpy as np
 import plotly.graph_objects as go
 from sklearn.model_selection import validation_curve as sk_validation_curve
 
-from model_landscape.lens._plotly_theme import lens_layout
+from model_landscape.lens._plotly_theme import LENS_COLORWAY, hex_to_rgba, lens_layout
 from model_landscape.lens._quickfn import quickfn
 
 
-def _band(fig: go.Figure, x: np.ndarray, mean: np.ndarray, std: np.ndarray, name: str) -> None:
+def _band(
+    fig: go.Figure,
+    x: np.ndarray,
+    mean: np.ndarray,
+    std: np.ndarray,
+    name: str,
+    color: str,
+) -> None:
     fig.add_trace(
         go.Scatter(
             x=x,
             y=mean,
             mode="lines+markers",
             name=name,
+            line=dict(color=color),
+            marker=dict(color=color),
             hovertemplate=f"{name}: %{{y:.3f}} @ %{{x}}<extra></extra>",
         )
     )
@@ -27,9 +36,10 @@ def _band(fig: go.Figure, x: np.ndarray, mean: np.ndarray, std: np.ndarray, name
             x=np.concatenate([x, x[::-1]]),
             y=np.concatenate([mean + std, (mean - std)[::-1]]),
             fill="toself",
+            fillcolor=hex_to_rgba(color, 0.15),
             mode="lines",
-            line=dict(width=0),
-            opacity=0.15,
+            line=dict(width=0, color=color),
+            name=f"{name} ± σ",
             showlegend=False,
             hoverinfo="skip",
         )
@@ -68,10 +78,10 @@ def validation_curve(
     val_std = val_scores.std(axis=1)
 
     fig = go.Figure()
-    _band(fig, param_range, train_mean, train_std, "train")
-    _band(fig, param_range, val_mean, val_std, "validation")
+    _band(fig, param_range, train_mean, train_std, "train", LENS_COLORWAY[0])
+    _band(fig, param_range, val_mean, val_std, "validation", LENS_COLORWAY[1])
     if log_x:
-        layout.setdefault("xaxis", {})["type"] = "log"
+        layout["xaxis"] = {**(layout.get("xaxis") or {}), "type": "log"}
     fig.update_layout(
         **lens_layout(
             title=layout.pop("title", f"Validation Curve ({param_name})"),

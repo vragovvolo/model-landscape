@@ -29,10 +29,12 @@ xgb = pytest.importorskip("xgboost")
 
 # Importing the panels has to come *after* importorskip so the module-level
 # skip kicks in cleanly on environments without xgboost.
+from model_landscape.lens._models import booster_class_scores  # noqa: E402
 from model_landscape.lens.classifier import (  # noqa: E402
     class_prediction_error,
     classification_report,
     confusion_matrix,
+    discrimination_threshold,
     precision_recall,
     roc_auc,
 )
@@ -175,3 +177,62 @@ def test_unsupported_model_gives_actionable_error():
 def test_unsupported_regressor_gives_actionable_error():
     with pytest.raises(AttributeError, match="from_predictions"):
         prediction_error(_BareModel(), np.zeros((4, 2)), np.array([1.0, 2.0, 3.0, 4.0]))
+
+
+def test_xgb_logitraw_booster_margins_and_dmatrix_passthrough():
+    X, y = load_breast_cancer(return_X_y=True)
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, random_state=0, test_size=0.3)
+    dtrain = xgb.DMatrix(X_tr, label=y_tr)
+    dtest = xgb.DMatrix(X_te)
+    booster = xgb.train(
+        {"objective": "binary:logitraw", "verbosity": 0},
+        dtrain,
+        num_boost_round=20,
+    )
+
+    scores = booster_class_scores(booster, dtest)
+    assert scores.shape == (len(y_te), 2)
+    assert np.allclose(scores[:, 0], -scores[:, 1])
+
+    _, dt_data = discrimination_threshold.__wrapped_impl__(booster, X_te, y_te, n_thresholds=40)
+    assert dt_data["best_f1"] > 0.85
+
+    fig_cm = confusion_matrix(booster, dtest, y_te)
+    cm = fig_cm.data[0].z
+    accuracy = (cm[0][0] + cm[1][1]) / len(y_te)
+    assert accuracy > 0.85
+
+
+def test_booster_class_scores_squeezes_n_by_1():
+    class _FakeBooster(xgb.Booster):
+        def predict(self, data, *args, **kwargs):
+            return np.array([[0.2], [0.8], [0.9]])
+
+    scores = booster_class_scores(_FakeBooster(), np.zeros((3, 2)))
+    assert scores.shape == (3, 2)
+    assert np.allclose(scores[:, 1], [0.2, 0.8, 0.9])
+    assert np.allclose(scores[:, 0], [0.8, 0.2, 0.1])
+
+
+def test_xgb_booster_confusion_matrix_reversed_labels_does_not_invert(xgb_binary_booster):
+    booster, X, y = xgb_binary_booster
+    fig_std = confusion_matrix(booster, X, y, labels=[0, 1])
+    fig_rev = confusion_matrix(booster, X, y, labels=[1, 0])
+
+    cm_std = [list(row) for row in fig_std.data[0].z]
+    cm_rev = [list(row) for row in fig_rev.data[0].z]
+    assert cm_rev == [[cm_std[1][1], cm_std[1][0]], [cm_std[0][1], cm_std[0][0]]]
+    assert (cm_rev[0][0] + cm_rev[1][1]) / len(y) > 0.85
+
+
+def test_xgb_multi_softmax_booster_gives_actionable_error():
+    X, y = load_iris(return_X_y=True)
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, random_state=0, test_size=0.3)
+    dtrain = xgb.DMatrix(X_tr, label=y_tr)
+    booster = xgb.train(
+        {"objective": "multi:softmax", "num_class": 3, "verbosity": 0},
+        dtrain,
+        num_boost_round=10,
+    )
+    with pytest.raises(ValueError, match="multi:softprob"):
+        roc_auc(booster, X_te, y_te)

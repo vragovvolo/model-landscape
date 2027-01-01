@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import mlflow
 import pandas as pd
 from mlflow.entities import Run
 
 from model_landscape._version import __version__
-from model_landscape.lens._artifacts import log_json_artifact
+from model_landscape.lens._artifacts import dumps_strict_json, log_json_artifact
 from model_landscape.lens._compat import has_logged_models
 
 SUMMARY_ARTIFACT_PATH = "lens/summary.json"
+
+__all__ = ["SUMMARY_ARTIFACT_PATH", "build", "cache", "load", "log"]
 
 _logger = logging.getLogger(__name__)
 
@@ -53,10 +57,10 @@ def log(
     if extra:
         payload.update(extra)
 
+    log_json_artifact(payload, artifact_path="lens", filename="summary.json")
+
     mlflow.set_tag("lens.version", __version__)
     mlflow.set_tag("lens.has_summary", "true")
-
-    log_json_artifact(payload, artifact_path="lens", filename="summary.json")
     return payload
 
 
@@ -71,14 +75,19 @@ def build(
     (append-only). Returns a DataFrame of all indexed run envelopes.
     """
     cached = load(cache_path) if cache_path else pd.DataFrame()
-    cached_run_ids = set(cached["run_id"].tolist()) if not cached.empty else set()
+    seen_run_ids = set(cached["run_id"].tolist()) if not cached.empty else set()
 
+    client = mlflow.tracking.MlflowClient()
     envelopes: list[dict] = []
-    for eid in experiment_ids:
-        for run in _search_all_runs(eid, tags):
-            if run.info.run_id in cached_run_ids:
-                continue
-            envelopes.append(_run_to_envelope(run))
+    with tempfile.TemporaryDirectory(prefix="model_landscape_lens_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for eid in experiment_ids:
+            for run in _search_all_runs(eid, tags, client=client):
+                run_id = run.info.run_id
+                if run_id in seen_run_ids:
+                    continue
+                seen_run_ids.add(run_id)
+                envelopes.append(_run_to_envelope(run, client=client, tmp_root=tmp_root))
 
     if not envelopes:
         return cached
@@ -100,7 +109,9 @@ def cache(index: pd.DataFrame, path: str) -> None:
     df = index.copy()
     for col in _JSON_COLUMNS:
         if col in df.columns:
-            df[col] = df[col].apply(lambda v: json.dumps(v) if isinstance(v, (dict, list)) else v)
+            df[col] = df[col].apply(
+                lambda v: dumps_strict_json(v, indent=None) if isinstance(v, (dict, list)) else v
+            )
     df.to_parquet(path, index=False)
 
 
@@ -136,7 +147,12 @@ def _check_filter_literal(value: str, label: str) -> None:
         )
 
 
-def _search_all_runs(experiment_id: str, tags: dict[str, str] | None = None) -> list[Run]:
+def _search_all_runs(
+    experiment_id: str,
+    tags: dict[str, str] | None = None,
+    *,
+    client: Any = None,
+) -> list[Run]:
     """Paginate through all runs in an experiment, defeating the 1000-run cap."""
     filter_parts: list[str] = []
     if tags:
@@ -146,10 +162,11 @@ def _search_all_runs(experiment_id: str, tags: dict[str, str] | None = None) -> 
             filter_parts.append(f"tags.`{k}` = '{v}'")
     filter_string = " AND ".join(filter_parts) if filter_parts else ""
 
+    mlflow_client = client or mlflow.tracking.MlflowClient()
     all_runs: list[Run] = []
     page_token: str | None = None
     while True:
-        result = mlflow.tracking.MlflowClient().search_runs(
+        result = mlflow_client.search_runs(
             experiment_ids=[experiment_id],
             filter_string=filter_string,
             max_results=_PAGE_SIZE,
@@ -163,13 +180,31 @@ def _search_all_runs(experiment_id: str, tags: dict[str, str] | None = None) -> 
     return all_runs
 
 
-def _run_to_envelope(run: Run) -> dict:
+def _has_summary_tag(tags: dict[str, str] | None) -> bool:
+    if not tags:
+        return False
+    val = tags.get("lens.has_summary")
+    if val is None:
+        return False
+    return str(val).strip().lower() in {"1", "true", "yes", "y"}
+
+
+def _run_to_envelope(
+    run: Run,
+    *,
+    client: Any = None,
+    tmp_root: Path | None = None,
+) -> dict:
     """Convert an MLflow Run into a Lens run envelope."""
     info = run.info
     data = run.data
 
-    summary_data = _load_summary_artifact(info.run_id)
-    logged_model_id = _get_logged_model_id(run) if has_logged_models() else None
+    summary_data = (
+        _load_summary_artifact(info.run_id, client=client, tmp_root=tmp_root)
+        if _has_summary_tag(data.tags)
+        else None
+    )
+    logged_model_id = _get_logged_model_id(run, client=client) if has_logged_models() else None
 
     envelope = {
         "lens_version": __version__,
@@ -199,14 +234,33 @@ def _run_to_envelope(run: Run) -> dict:
     return envelope
 
 
-def _load_summary_artifact(run_id: str) -> dict | None:
+def _load_summary_artifact(
+    run_id: str,
+    *,
+    client: Any = None,
+    tmp_root: Path | None = None,
+) -> dict | None:
     """Attempt to download and parse the lens/summary.json artifact from a run."""
-    try:
-        client = mlflow.tracking.MlflowClient()
-        tmp_path = client.download_artifacts(run_id, "lens/summary.json")
-        return json.loads(Path(tmp_path).read_text())
-    except Exception:
-        return None
+    mlflow_client = client or mlflow.tracking.MlflowClient()
+    if tmp_root is not None:
+        run_dir = tmp_root / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            local_path = mlflow_client.download_artifacts(
+                run_id, SUMMARY_ARTIFACT_PATH, dst_path=str(run_dir)
+            )
+            return json.loads(Path(local_path).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="model_landscape_lens_") as tmp_dir:
+        try:
+            local_path = mlflow_client.download_artifacts(
+                run_id, SUMMARY_ARTIFACT_PATH, dst_path=tmp_dir
+            )
+            return json.loads(Path(local_path).read_text(encoding="utf-8"))
+        except Exception:
+            return None
 
 
 def _active_run_logged_model_id() -> str | None:
@@ -218,14 +272,15 @@ def _active_run_logged_model_id() -> str | None:
         return None
     try:
         # Re-fetch: the active Run object does not track outputs logged later.
-        run = mlflow.tracking.MlflowClient().get_run(active.info.run_id)
+        client = mlflow.tracking.MlflowClient()
+        run = client.get_run(active.info.run_id)
     except Exception:
         _logger.debug("Could not fetch active run %s", active.info.run_id, exc_info=True)
         return None
-    return _get_logged_model_id(run)
+    return _get_logged_model_id(run, client=client)
 
 
-def _get_logged_model_id(run: Run) -> str | None:
+def _get_logged_model_id(run: Run, *, client: Any = None) -> str | None:
     """Extract the LoggedModel ID for a run, if any.
 
     MLflow 3.x records logged models in ``run.outputs.model_outputs``; that is
@@ -249,7 +304,7 @@ def _get_logged_model_id(run: Run) -> str | None:
     4. If every lookup fails, the last listed output at the highest step is
        returned. Skips and this fallback are logged at debug level.
     """
-    model_id = _model_id_from_outputs(run)
+    model_id = _model_id_from_outputs(run, client=client)
     if model_id:
         return model_id
     try:
@@ -261,7 +316,7 @@ def _get_logged_model_id(run: Run) -> str | None:
     return None
 
 
-def _model_id_from_outputs(run: Run) -> str | None:
+def _model_id_from_outputs(run: Run, *, client: Any = None) -> str | None:
     """Return the most recent model ID from ``run.outputs.model_outputs``."""
     outputs = getattr(run, "outputs", None)
     model_outputs = [
@@ -275,12 +330,12 @@ def _model_id_from_outputs(run: Run) -> str | None:
     if len(tied) == 1:
         return tied[0].model_id
 
-    client = mlflow.tracking.MlflowClient()
+    mlflow_client = client or mlflow.tracking.MlflowClient()
     best_id: str | None = None
     best_created = -1
     for output in tied:
         try:
-            created = client.get_logged_model(output.model_id).creation_timestamp or 0
+            created = mlflow_client.get_logged_model(output.model_id).creation_timestamp or 0
         except Exception:
             _logger.debug(
                 "Skipping logged model %s: lookup failed or model deleted",

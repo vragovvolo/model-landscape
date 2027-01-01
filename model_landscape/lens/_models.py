@@ -16,43 +16,63 @@ on the panel quick functions and pass pre-computed outputs.
 
 from __future__ import annotations
 
+import json
+import sys
 from typing import Any
 
 import numpy as np
 
 
-def _xgboost_booster_module():
-    """Return the xgboost module if available, else None."""
-    try:
-        import xgboost
-
-        return xgboost
-    except ImportError:
-        return None
+def _xgboost_booster_module() -> Any:
+    """Return the loaded xgboost module if present in sys.modules, else None."""
+    return sys.modules.get("xgboost")
 
 
-def _lightgbm_booster_module():
-    try:
-        import lightgbm
-
-        return lightgbm
-    except ImportError:
-        return None
+def _lightgbm_booster_module() -> Any:
+    """Return the loaded lightgbm module if present in sys.modules, else None."""
+    return sys.modules.get("lightgbm")
 
 
 def is_xgboost_booster(model: Any) -> bool:
     xgb = _xgboost_booster_module()
-    return xgb is not None and isinstance(model, xgb.Booster)
+    return xgb is not None and hasattr(xgb, "Booster") and isinstance(model, xgb.Booster)
 
 
 def is_lightgbm_booster(model: Any) -> bool:
     lgb = _lightgbm_booster_module()
-    return lgb is not None and isinstance(model, lgb.Booster)
+    return lgb is not None and hasattr(lgb, "Booster") and isinstance(model, lgb.Booster)
 
 
 def is_booster(model: Any) -> bool:
     """True if `model` is a low-level Booster from xgboost or lightgbm."""
     return is_xgboost_booster(model) or is_lightgbm_booster(model)
+
+
+def _has_categorical_columns(X: Any) -> bool:
+    dtypes = getattr(X, "dtypes", None)
+    if dtypes is None:
+        return False
+    try:
+        return any(getattr(dt, "name", "") == "category" for dt in dtypes)
+    except TypeError:
+        return False
+
+
+def _xgboost_objective(model: Any) -> str:
+    if is_xgboost_booster(model) and hasattr(model, "save_config"):
+        try:
+            config = json.loads(model.save_config())
+            return str(config.get("learner", {}).get("objective", {}).get("name", ""))
+        except Exception:
+            return ""
+    return ""
+
+
+def _is_raw_margin_booster(model: Any, raw: np.ndarray) -> bool:
+    if _xgboost_objective(model) in {"binary:logitraw", "binary:hinge"}:
+        return True
+    finite = raw[np.isfinite(raw)]
+    return bool(finite.size > 0 and (np.min(finite) < 0.0 or np.max(finite) > 1.0))
 
 
 def booster_predict_raw(model: Any, X: Any) -> np.ndarray:
@@ -65,7 +85,13 @@ def booster_predict_raw(model: Any, X: Any) -> np.ndarray:
     """
     if is_xgboost_booster(model):
         xgb = _xgboost_booster_module()
-        return np.asarray(model.predict(xgb.DMatrix(X)))
+        if isinstance(X, xgb.DMatrix):
+            dmat = X
+        elif _has_categorical_columns(X):
+            dmat = xgb.DMatrix(X, enable_categorical=True)
+        else:
+            dmat = xgb.DMatrix(X)
+        return np.asarray(model.predict(dmat))
     if is_lightgbm_booster(model):
         return np.asarray(model.predict(X))
     raise TypeError(f"not a supported Booster: {type(model).__name__}")
@@ -74,11 +100,21 @@ def booster_predict_raw(model: Any, X: Any) -> np.ndarray:
 def booster_class_scores(model: Any, X: Any) -> np.ndarray:
     """Booster output as per-class scores, shape ``(n, k)``.
 
-    Binary output of shape ``(n,)`` is expanded to ``(n, 2)`` with
-    column 0 = ``1 - p`` and column 1 = ``p`` so downstream code can
-    treat binary and multi-class uniformly.
+    Binary output of shape ``(n,)`` or ``(n, 1)`` is expanded to ``(n, 2)``
+    with columns ``[1 - p, p]`` for probabilities or ``[-m, m]`` for raw
+    margins so downstream code can treat binary and multi-class uniformly.
     """
+    if _xgboost_objective(model) == "multi:softmax":
+        raise ValueError(
+            "XGBoost Booster with objective='multi:softmax' outputs class indices rather than "
+            "class scores. Train with objective='multi:softprob' for score-based panels, or "
+            "pass predicted labels to <panel>.from_predictions(y_true, y_pred)."
+        )
     raw = booster_predict_raw(model, X)
+    if raw.ndim == 2 and raw.shape[1] == 1:
+        raw = raw[:, 0]
     if raw.ndim == 1:
+        if _is_raw_margin_booster(model, raw):
+            return np.column_stack([-raw, raw])
         return np.column_stack([1.0 - raw, raw])
     return raw

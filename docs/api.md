@@ -172,10 +172,10 @@ knows how to interpret it.
 ### `log_panel`
 
 ```python
-model_landscape.lens.panels.log_panel(panel_type: str, data: dict | pd.DataFrame | list, *, top_n: int | None = None, labels: list[str] | None = None, extra: dict[str, Any] | None = None) -> dict
+model_landscape.lens.panels.log_panel(panel_type: str, data: dict | pd.DataFrame | list, *, top_n: int | None = None, labels: list[str] | None = None, extra: dict[str, Any] | None = None, run_id: str | None = None) -> dict
 ```
 
-Log a structured panel artifact to the active MLflow run.
+Log a structured panel artifact to an MLflow run.
 
 **Args**
 
@@ -184,6 +184,7 @@ Log a structured panel artifact to the active MLflow run.
 - `top_n`: For feature_importance, limit to top N features.
 - `labels`: For confusion_matrix, the class labels.
 - `extra`: Arbitrary extra metadata to include.
+- `run_id`: Optional target MLflow run ID. Defaults to the active run.
 
 **Returns**
 
@@ -193,7 +194,7 @@ The panel payload that was logged.
 
 Training-run drift detection across MLflow experiments.
 
-Computes feature drift (via PSI, KL, JS) and prediction shift between a
+Computes feature drift (via PSI, KL, JS, KS) and prediction shift between a
 reference run and the current run. Scoped to training-run drift, not
 production inference monitoring.
 
@@ -216,7 +217,7 @@ Population Stability Index between two 1-D distributions.
 ### `log_drift`
 
 ```python
-model_landscape.lens.drift.log_drift(reference_run_id: str, features: pd.DataFrame, predictions: pd.Series | np.ndarray | None = None, reference_features: pd.DataFrame | None = None, reference_predictions: pd.Series | np.ndarray | None = None, n_bins: int = 20) -> dict
+model_landscape.lens.drift.log_drift(reference_run_id: str, features: pd.DataFrame, predictions: pd.Series | np.ndarray | None = None, reference_features: pd.DataFrame | None = None, reference_predictions: pd.Series | np.ndarray | None = None, n_bins: int = 20, *, top_k: int = 50, include_raw_sample: bool = False, max_sample_size: int = 1000) -> dict[str, Any]
 ```
 
 Log training-run drift relative to a reference run.
@@ -224,8 +225,34 @@ Log training-run drift relative to a reference run.
 If *reference_features* / *reference_predictions* are not provided, they
 are loaded from the reference run's `lens/drift_snapshot.json` artifact.
 
-Stores the result as `lens/drift.json` on the active run and a
-data snapshot as `lens/drift_snapshot.json` for future comparisons.
+Stores the result as `lens/drift.json` on the active run and a compact
+distribution snapshot as `lens/drift_snapshot.json` for future comparisons.
+
+### `save_snapshot`
+
+```python
+model_landscape.lens.drift.save_snapshot(features: pd.DataFrame, predictions: pd.Series | np.ndarray | None = None, *, n_bins: int = 20, top_k: int = 50, include_raw_sample: bool = False, max_sample_size: int = 1000) -> dict[str, Any]
+```
+
+Build and log a compact versioned distribution snapshot to the active run.
+
+Stores histograms, quantiles, moments, null/non-finite counts for numeric
+columns and bounded Top-K value counts for categorical columns as
+`lens/drift_snapshot.json`. Raw records are omitted unless
+`include_raw_sample=True` is explicitly requested.
+
+**Args**
+
+- `features`: Feature DataFrame for the current run.
+- `predictions`: Optional 1-D predictions array or Series.
+- `n_bins`: Number of histogram bins for numeric features/predictions.
+- `top_k`: Maximum distinct categories kept per categorical feature.
+- `include_raw_sample`: If `True`, include a bounded deterministic sample of finite numeric values.
+- `max_sample_size`: Maximum sampled values per numeric column when `include_raw_sample=True`.
+
+**Returns**
+
+The snapshot payload that was logged.
 
 ## Run summary
 

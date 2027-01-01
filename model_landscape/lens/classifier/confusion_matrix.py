@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 import plotly.graph_objects as go
 from sklearn.metrics import confusion_matrix as sk_confusion_matrix
 
+from model_landscape.lens._models import is_booster
 from model_landscape.lens._plotly_theme import lens_layout
 from model_landscape.lens._quickfn import quickfn
-from model_landscape.lens.classifier._utils import class_labels, predict_labels
+from model_landscape.lens.classifier._utils import class_labels, predict_labels, squeeze_1d
 
 
 def _build(
@@ -21,7 +21,9 @@ def _build(
     normalize: str | None = None,
     **layout: Any,
 ) -> tuple:
-    cm = sk_confusion_matrix(y_true, y_pred, labels=classes, normalize=normalize)
+    y_true_1d = squeeze_1d(y_true)
+    y_pred_1d = squeeze_1d(y_pred)
+    cm = sk_confusion_matrix(y_true_1d, y_pred_1d, labels=classes, normalize=normalize)
     text_fmt = ".2f" if normalize else "d"
     text = [[format(v, text_fmt) for v in row] for row in cm]
     label_strs = [str(c) for c in classes]
@@ -76,9 +78,12 @@ def confusion_matrix(
             (``None``, ``"true"``, ``"pred"``, or ``"all"``).
         labels: Explicit class label ordering (defaults to ``model.classes_``).
     """
-    classes = labels if labels is not None else class_labels(model, y)
-    y_pred = predict_labels(model, X, classes)
-    return _build(y, y_pred, classes, normalize=normalize, **layout)
+    model_classes = class_labels(model, y)
+    display_classes = labels if labels is not None else model_classes
+    if is_booster(model) and labels is not None and len(model_classes) < len(display_classes):
+        model_classes = sorted(display_classes)
+    y_pred = predict_labels(model, X, model_classes)
+    return _build(y, y_pred, display_classes, normalize=normalize, **layout)
 
 
 @quickfn(panel_type="confusion_matrix")
@@ -91,12 +96,12 @@ def _from_predictions(
     **layout: Any,
 ) -> tuple:
     """Confusion matrix from pre-computed predictions."""
+    y_true_1d = squeeze_1d(y_true)
+    y_pred_1d = squeeze_1d(y_pred)
     classes = (
-        labels
-        if labels is not None
-        else sorted(set(np.asarray(y_true).tolist()) | set(np.asarray(y_pred).tolist()))
+        labels if labels is not None else sorted(set(y_true_1d.tolist()) | set(y_pred_1d.tolist()))
     )
-    return _build(y_true, y_pred, classes, normalize=normalize, **layout)
+    return _build(y_true_1d, y_pred_1d, classes, normalize=normalize, **layout)
 
 
 confusion_matrix.from_predictions = _from_predictions

@@ -10,27 +10,36 @@ from sklearn.metrics import r2_score
 
 from model_landscape.lens._plotly_theme import LENS_DIAGONAL_COLOR, lens_layout
 from model_landscape.lens._quickfn import quickfn
-from model_landscape.lens.regressor._utils import predict_values
+from model_landscape.lens.regressor._utils import as_1d_float, predict_values
 
 
 def _build(y_true: Any, y_pred: Any, **layout: Any) -> tuple:
-    y_true = np.asarray(y_true, dtype=float)
-    y_pred = np.asarray(y_pred, dtype=float)
-    r2 = float(r2_score(y_true, y_pred))
+    y_true_1d = as_1d_float(y_true, "y_true")
+    y_pred_1d = as_1d_float(y_pred, "y_pred")
+    if y_true_1d.shape != y_pred_1d.shape:
+        raise ValueError(
+            f"y_true and y_pred length mismatch: {y_true_1d.shape[0]} vs {y_pred_1d.shape[0]}"
+        )
+    if y_true_1d.size == 0:
+        raise ValueError("y_true and y_pred must be non-empty")
+    r2 = float(r2_score(y_true_1d, y_pred_1d))
 
-    lo = float(min(y_true.min(), y_pred.min()))
-    hi = float(max(y_true.max(), y_pred.max()))
+    lo = float(min(y_true_1d.min(), y_pred_1d.min()))
+    hi = float(max(y_true_1d.max(), y_pred_1d.max()))
 
-    # Best-fit line via least squares
-    slope, intercept = np.polyfit(y_true, y_pred, 1)
+    # Best-fit line via least squares (guard constant y_true)
+    if float(np.ptp(y_true_1d)) == 0.0:
+        slope, intercept = 0.0, float(np.mean(y_pred_1d))
+    else:
+        slope, intercept = (float(v) for v in np.polyfit(y_true_1d, y_pred_1d, 1))
     line_x = np.array([lo, hi])
     line_y = slope * line_x + intercept
 
     fig = go.Figure()
     fig.add_trace(
         go.Scatter(
-            x=y_true,
-            y=y_pred,
+            x=y_true_1d,
+            y=y_pred_1d,
             mode="markers",
             name=f"predictions (R²={r2:.3f})",
             marker=dict(size=6, opacity=0.6),
@@ -65,7 +74,7 @@ def _build(y_true: Any, y_pred: Any, **layout: Any) -> tuple:
     )
 
     data = {
-        "points": [{"y_true": float(t), "y_pred": float(p)} for t, p in zip(y_true, y_pred)],
+        "points": [{"y_true": float(t), "y_pred": float(p)} for t, p in zip(y_true_1d, y_pred_1d)],
         "r2": r2,
         "slope": float(slope),
         "intercept": float(intercept),

@@ -11,19 +11,34 @@ from sklearn.preprocessing import label_binarize
 
 from model_landscape.lens._plotly_theme import lens_layout
 from model_landscape.lens._quickfn import quickfn
-from model_landscape.lens.classifier._utils import class_labels, is_binary, predict_scores
+from model_landscape.lens.classifier._utils import (
+    binary_indicator,
+    class_labels,
+    extract_binary_scores,
+    infer_classes_from_scores,
+    is_binary,
+    predict_scores,
+)
 
 
 def _build(y_true: Any, y_score: np.ndarray, classes: list[Any], **layout: Any) -> tuple:
     y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
+    if y_true.ndim == 2 and y_true.shape[1] == 1:
+        y_true = y_true[:, 0]
+    y_score = np.asarray(y_score, dtype=float)
+
+    if len(classes) < 2:
+        raise ValueError(
+            f"precision_recall requires at least 2 classes (got {len(classes)}); "
+            "pass classes=[neg, pos] when y_true contains only one class."
+        )
 
     curves: list[dict] = []
     if is_binary(classes):
-        pos_idx = 1 if y_score.ndim == 2 else 0
-        scores_pos = y_score[:, pos_idx] if y_score.ndim == 2 else y_score
+        scores_pos = extract_binary_scores(y_score, pos_idx=1)
         precision, recall, _ = precision_recall_curve(y_true, scores_pos, pos_label=classes[1])
-        ap = float(average_precision_score((y_true == classes[1]).astype(int), scores_pos))
+        y_pos = binary_indicator(y_true, classes[1])
+        ap = float(average_precision_score(y_pos, scores_pos))
         curves.append(
             {
                 "label": str(classes[1]),
@@ -33,6 +48,11 @@ def _build(y_true: Any, y_score: np.ndarray, classes: list[Any], **layout: Any) 
             }
         )
     else:
+        if y_score.ndim != 2 or y_score.shape[1] != len(classes):
+            raise ValueError(
+                f"Expected 2-D score array with {len(classes)} columns for multi-class "
+                f"precision-recall, got shape {y_score.shape}"
+            )
         y_bin = label_binarize(y_true, classes=classes)
         for i, cls in enumerate(classes):
             precision, recall, _ = precision_recall_curve(y_bin[:, i], y_score[:, i])
@@ -92,13 +112,10 @@ def _from_scores(
     **layout: Any,
 ) -> tuple:
     """Precision-recall from pre-computed scores."""
-    y_score = np.asarray(y_score)
+    y_score_arr = np.asarray(y_score, dtype=float)
     if classes is None:
-        if y_score.ndim == 1 or y_score.shape[1] == 1:
-            classes = sorted(set(np.asarray(y_true).tolist()))
-        else:
-            classes = list(range(y_score.shape[1]))
-    return _build(y_true, y_score, classes, **layout)
+        classes = infer_classes_from_scores(y_true, y_score_arr)
+    return _build(y_true, y_score_arr, classes, **layout)
 
 
 precision_recall.from_scores = _from_scores

@@ -11,17 +11,30 @@ from sklearn.preprocessing import label_binarize
 
 from model_landscape.lens._plotly_theme import LENS_DIAGONAL_COLOR, lens_layout
 from model_landscape.lens._quickfn import quickfn
-from model_landscape.lens.classifier._utils import class_labels, is_binary, predict_scores
+from model_landscape.lens.classifier._utils import (
+    class_labels,
+    extract_binary_scores,
+    infer_classes_from_scores,
+    is_binary,
+    predict_scores,
+)
 
 
 def _build(y_true: Any, y_score: np.ndarray, classes: list[Any], **layout: Any) -> tuple:
     y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
+    if y_true.ndim == 2 and y_true.shape[1] == 1:
+        y_true = y_true[:, 0]
+    y_score = np.asarray(y_score, dtype=float)
+
+    if len(classes) < 2:
+        raise ValueError(
+            f"roc_auc requires at least 2 classes (got {len(classes)}); "
+            "pass classes=[neg, pos] when y_true contains only one class."
+        )
 
     curves: list[dict] = []
     if is_binary(classes):
-        pos_idx = 1 if y_score.ndim == 2 else 0
-        scores_pos = y_score[:, pos_idx] if y_score.ndim == 2 else y_score
+        scores_pos = extract_binary_scores(y_score, pos_idx=1)
         fpr, tpr, _ = roc_curve(y_true, scores_pos, pos_label=classes[1])
         curves.append(
             {
@@ -32,6 +45,11 @@ def _build(y_true: Any, y_score: np.ndarray, classes: list[Any], **layout: Any) 
             }
         )
     else:
+        if y_score.ndim != 2 or y_score.shape[1] != len(classes):
+            raise ValueError(
+                f"Expected 2-D score array with {len(classes)} columns for multi-class ROC, "
+                f"got shape {y_score.shape}"
+            )
         y_bin = label_binarize(y_true, classes=classes)
         for i, cls in enumerate(classes):
             fpr, tpr, _ = roc_curve(y_bin[:, i], y_score[:, i])
@@ -85,10 +103,14 @@ def _build(y_true: Any, y_score: np.ndarray, classes: list[Any], **layout: Any) 
         )
     )
 
+    per_class_aucs = [c["auc"] for c in curves if c["label"] != "micro-average"]
+    finite_aucs = [a for a in per_class_aucs if np.isfinite(a)]
+    macro_auc = float(np.mean(finite_aucs)) if finite_aucs else float("nan")
+
     data = {
         "classes": curves,
         "n_classes": len(classes),
-        "macro_auc": float(np.mean([c["auc"] for c in curves if c["label"] != "micro-average"])),
+        "macro_auc": macro_auc,
     }
     return fig, data
 
@@ -122,13 +144,10 @@ def _from_scores(
     **layout: Any,
 ) -> tuple:
     """ROC from pre-computed scores. Pass per-class probabilities/scores."""
-    y_score = np.asarray(y_score)
+    y_score_arr = np.asarray(y_score, dtype=float)
     if classes is None:
-        if y_score.ndim == 1 or y_score.shape[1] == 1:
-            classes = sorted(set(np.asarray(y_true).tolist()))
-        else:
-            classes = list(range(y_score.shape[1]))
-    return _build(y_true, y_score, classes, **layout)
+        classes = infer_classes_from_scores(y_true, y_score_arr)
+    return _build(y_true, y_score_arr, classes, **layout)
 
 
 roc_auc.from_scores = _from_scores

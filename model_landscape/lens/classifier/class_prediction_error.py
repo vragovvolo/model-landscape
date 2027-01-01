@@ -4,17 +4,18 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 import plotly.graph_objects as go
 from sklearn.metrics import confusion_matrix as sk_confusion_matrix
 
 from model_landscape.lens._plotly_theme import lens_layout
 from model_landscape.lens._quickfn import quickfn
-from model_landscape.lens.classifier._utils import class_labels, predict_labels
+from model_landscape.lens.classifier._utils import class_labels, predict_labels, squeeze_1d
 
 
 def _build(y_true: Any, y_pred: Any, classes: list[Any], **layout: Any) -> tuple:
-    cm = sk_confusion_matrix(y_true, y_pred, labels=classes)
+    y_true_1d = squeeze_1d(y_true)
+    y_pred_1d = squeeze_1d(y_pred)
+    cm = sk_confusion_matrix(y_true_1d, y_pred_1d, labels=classes)
     label_strs = [str(c) for c in classes]
 
     fig = go.Figure()
@@ -67,9 +68,11 @@ def _from_predictions(
     **layout: Any,
 ) -> tuple:
     """Class prediction error from pre-computed predictions."""
+    y_true_1d = squeeze_1d(y_true)
+    y_pred_1d = squeeze_1d(y_pred)
     if classes is None:
-        classes = sorted(set(np.asarray(y_true).tolist()) | set(np.asarray(y_pred).tolist()))
-    return _build(y_true, y_pred, classes, **layout)
+        classes = sorted(set(y_true_1d.tolist()) | set(y_pred_1d.tolist()))
+    return _build(y_true_1d, y_pred_1d, classes, **layout)
 
 
 class_prediction_error.from_predictions = _from_predictions
