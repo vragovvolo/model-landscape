@@ -299,7 +299,7 @@ def _compute_guidance_block(
                 className="py-2 mb-2",
             )
         )
-    elif recent_runs > 0:
+    elif recent_runs > 0 and footprint_category != "no_data":
         alerts.append(
             dbc.Alert(
                 f"Recent runs indicate {footprint} compute footprint (median duration {median_duration}). Use this telemetry as the practical workload signal instead of estimating cost from rows alone.",
@@ -713,6 +713,12 @@ def _render_refresh_diagnostics(diagnostics: dict | None) -> html.Div:
             color="secondary",
             className="py-2 mb-3",
         )
+    elif state == "incomplete_telemetry":
+        state_alert = dbc.Alert(
+            "Recent runs completed without per-stage timing telemetry. Re-run control-plane setup and refresh to populate stage timings.",
+            color="info",
+            className="py-2 mb-3",
+        )
     elif state == "failure_heavy":
         state_alert = dbc.Alert(
             "Recent failures limit timing guidance. Review recent error messages first.",
@@ -720,12 +726,27 @@ def _render_refresh_diagnostics(diagnostics: dict | None) -> html.Div:
             className="py-2 mb-3",
         )
 
+    if state == "ready":
+        bottleneck_card_color = "warning"
+    elif state == "incomplete_telemetry":
+        bottleneck_card_color = "info"
+    else:
+        bottleneck_card_color = "secondary"
+
+    median_duration_ms = summary.get("median_duration_ms")
+    median_duration_display = (
+        "—"
+        if str(summary.get("compute_footprint_category") or "") == "no_data"
+        and not median_duration_ms
+        else _format_duration_ms(median_duration_ms)
+    )
+
     summary_cards = dbc.Row(
         [
             dbc.Col(
                 make_metric_card(
                     "Recent Median Duration",
-                    _format_duration_ms(summary.get("median_duration_ms")),
+                    median_duration_display,
                     "Successful runs",
                 ),
                 md=3,
@@ -735,7 +756,7 @@ def _render_refresh_diagnostics(diagnostics: dict | None) -> html.Div:
                     "Dominant Bottleneck",
                     str(summary.get("dominant_bottleneck") or "Insufficient Data"),
                     "Recent successful runs",
-                    "warning" if state == "ready" else "secondary",
+                    bottleneck_card_color,
                 ),
                 md=3,
             ),

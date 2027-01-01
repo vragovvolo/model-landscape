@@ -4232,3 +4232,348 @@ def test_has_running_refresh_run_checks_all_scopes() -> None:
     assert "scope = %s" not in sql
     assert "status IN (%s)" in sql
     assert params == ("payments_risk_v1", "running")
+
+
+def test_refresh_runs_ddl_and_migrations_include_stage_timing_columns() -> None:
+    from model_landscape.services.schema import ddl, refresh_run_migration_columns
+
+    timing_columns = (
+        "source_metadata_ms",
+        "daily_profiles_ms",
+        "derivation_ms",
+        "persistence_ms",
+        "total_duration_ms",
+    )
+    migrations = refresh_run_migration_columns()
+    refresh_runs_ddl = ddl(TableNames("model_observability", "control_plane"))["refresh_runs"]
+
+    for column in timing_columns:
+        assert migrations[column] == "BIGINT"
+        assert f"{column} BIGINT" in refresh_runs_ddl
+
+    warehouse = FakeWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+
+    repository.ensure_control_plane()
+
+    for column in timing_columns:
+        assert any(
+            "ALTER TABLE model_observability.control_plane.refresh_runs" in sql
+            and f"ADD COLUMNS ({column} BIGINT)" in sql
+            for sql in warehouse.executed
+        )
+
+
+def test_complete_refresh_run_persists_stage_timings_and_normalizes_reads() -> None:
+    class _RecentRunsWarehouse(FakeWarehouse):
+        def query_params(self, sql: str, params: tuple) -> pd.DataFrame:
+            if "SELECT *" in sql and "FROM model_observability.control_plane.refresh_runs" in sql:
+                return pd.DataFrame(
+                    [
+                        {
+                            "run_id": "run-timed",
+                            "model_key": params[0],
+                            "scope": "bootstrap",
+                            "status": "completed",
+                            "started_at": "2026-01-21T10:00:00+00:00",
+                            "completed_at": "2026-01-21T10:00:06+00:00",
+                            "source_metadata_ms": 1200.0,
+                            "daily_profiles_ms": 3400.0,
+                            "derivation_ms": 800.0,
+                            "persistence_ms": 600.0,
+                            "total_duration_ms": 6000.0,
+                        },
+                        {
+                            "run_id": "run-legacy",
+                            "model_key": params[0],
+                            "scope": "drift_quality",
+                            "status": "completed",
+                            "started_at": "2026-01-20T10:00:00+00:00",
+                            "completed_at": "2026-01-20T10:01:00+00:00",
+                            "source_metadata_ms": float("nan"),
+                            "daily_profiles_ms": float("nan"),
+                            "derivation_ms": float("nan"),
+                            "persistence_ms": float("nan"),
+                            "total_duration_ms": float("nan"),
+                        },
+                    ]
+                )
+            return super().query_params(sql, params)
+
+    warehouse = _RecentRunsWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+
+    run_id = repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="backfill",
+        scope="bootstrap",
+    )
+    start_sql, start_params = warehouse.executed_params[-1]
+    _assert_valid_sql_params(start_sql, start_params)
+    assert "source_metadata_ms" in start_sql
+    assert "total_duration_ms" in start_sql
+
+    repository.complete_refresh_run(
+        run_id,
+        status="completed",
+        window_count=3,
+        drift_row_count=12,
+        quality_row_count=1,
+        performance_row_count=4,
+        incident_row_count=0,
+        generation_id=run_id,
+        publish=True,
+        source_metadata_ms=1200,
+        daily_profiles_ms=3400,
+        derivation_ms=800,
+        persistence_ms=600,
+        total_duration_ms=6000,
+    )
+    complete_sql, complete_params = warehouse.executed_params[-1]
+    _assert_valid_sql_params(complete_sql, complete_params)
+    assert "source_metadata_ms = CAST(%s AS BIGINT)" in complete_sql
+    assert "daily_profiles_ms = CAST(%s AS BIGINT)" in complete_sql
+    assert "derivation_ms = CAST(%s AS BIGINT)" in complete_sql
+    assert "persistence_ms = CAST(%s AS BIGINT)" in complete_sql
+    assert "total_duration_ms = CAST(%s AS BIGINT)" in complete_sql
+    assert complete_params[7:12] == (1200, 3400, 800, 600, 6000)
+
+    recent_runs = repository.get_recent_refresh_runs("payments_risk_v1", limit=10)
+    assert len(recent_runs) == 2
+    assert recent_runs[0]["source_metadata_ms"] == 1200
+    assert isinstance(recent_runs[0]["source_metadata_ms"], int)
+    assert recent_runs[0]["daily_profiles_ms"] == 3400
+    assert recent_runs[0]["derivation_ms"] == 800
+    assert recent_runs[0]["persistence_ms"] == 600
+    assert recent_runs[0]["total_duration_ms"] == 6000
+    assert recent_runs[1]["source_metadata_ms"] is None
+    assert recent_runs[1]["total_duration_ms"] is None
+
+    # Nullable Arrow/Int64 pd.NA, pd.NaT, np.bool_, and explicit 0 values must normalize safely.
+    import numpy as np
+
+    from model_landscape.services.control_plane import _as_optional_int, _normalize_refresh_run_row
+
+    assert _as_optional_int(pd.NA) is None
+    assert _as_optional_int(pd.NaT) is None
+    assert _as_optional_int(np.bool_(True)) is None
+    assert _as_optional_int(True) is None
+    assert _as_optional_int(0) == 0
+    assert _as_optional_int("  ") is None
+    normalized = _normalize_refresh_run_row(
+        {
+            "source_metadata_ms": 0,
+            "daily_profiles_ms": pd.NA,
+            "derivation_ms": pd.NaT,
+            "persistence_ms": np.bool_(False),
+            "total_duration_ms": 42,
+        }
+    )
+    assert normalized == {
+        "source_metadata_ms": 0,
+        "daily_profiles_ms": None,
+        "derivation_ms": None,
+        "persistence_ms": None,
+        "total_duration_ms": 42,
+    }
+
+    # Explicit 0 stage timings must persist as 0 rather than NULL.
+    repository.complete_refresh_run(
+        run_id,
+        status="completed",
+        source_metadata_ms=0,
+        daily_profiles_ms=None,
+        derivation_ms=0,
+        persistence_ms=0,
+        total_duration_ms=0,
+    )
+    zero_sql, zero_params = warehouse.executed_params[-1]
+    _assert_valid_sql_params(zero_sql, zero_params)
+    assert zero_params[7:12] == (0, None, 0, 0, 0)
+
+
+def test_refresh_runner_persists_stage_timings_through_control_plane_to_diagnostics(
+    monkeypatch,
+) -> None:
+    from model_landscape.services.refresh_diagnostics import build_refresh_diagnostics
+
+    start = datetime(2026, 1, 1)
+    source_rows: list[dict[str, object]] = []
+    for day in range(16):
+        for offset in range(2):
+            source_rows.append(
+                {
+                    "event_ts": start + timedelta(days=day, hours=offset),
+                    "model_id": "m1",
+                    "prediction": 0.2 if day < 8 else 0.8,
+                    "label": 0 if day < 8 else 1,
+                    "entity_id": f"entity-{day}-{offset}",
+                    "amount": float(10 + day + offset),
+                    "segment": "a" if offset == 0 else "b",
+                }
+            )
+    source_frame = pd.DataFrame(source_rows)
+
+    class _TimingPersistenceWarehouse(FakeWarehouse):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refresh_runs: dict[str, dict[str, object]] = {}
+            self.run_order: list[str] = []
+
+        def execute_params(self, sql: str, params: tuple) -> None:
+            _assert_valid_sql_params(sql, params)
+            super().execute_params(sql, params)
+            if "INSERT INTO model_observability.control_plane.refresh_runs" in sql:
+                run_id = str(params[0])
+                self.refresh_runs[run_id] = {
+                    "run_id": run_id,
+                    "model_key": params[1],
+                    "scope": params[4],
+                    "status": params[5],
+                    "started_at": params[6],
+                    "completed_at": None,
+                    "rows_scanned": params[17],
+                    "label_rows_scanned": params[18],
+                    "source_metadata_ms": None,
+                    "daily_profiles_ms": None,
+                    "derivation_ms": None,
+                    "persistence_ms": None,
+                    "total_duration_ms": None,
+                    "error_message": "",
+                    "generation_id": "",
+                    "published_at": None,
+                }
+                self.run_order.append(run_id)
+            elif "UPDATE model_observability.control_plane.refresh_runs" in sql:
+                if "source_metadata_ms = CAST(%s AS BIGINT)" in sql:
+                    run_id = str(params[15])
+                    row = self.refresh_runs[run_id]
+                    row["status"] = params[0]
+                    row["completed_at"] = params[1]
+                    row["source_metadata_ms"] = params[7]
+                    row["daily_profiles_ms"] = params[8]
+                    row["derivation_ms"] = params[9]
+                    row["persistence_ms"] = params[10]
+                    row["total_duration_ms"] = params[11]
+                    row["error_message"] = params[12]
+                    row["generation_id"] = params[13]
+                    row["published_at"] = params[14]
+                elif "data_min_date = CAST(%s AS DATE)" in sql:
+                    run_id = str(params[6])
+                    row = self.refresh_runs[run_id]
+                    row["rows_scanned"] = params[4]
+                    row["label_rows_scanned"] = params[5]
+
+        def _route_source_query(self, sql: str) -> pd.DataFrame | None:
+            if "COUNT(*) AS total_rows" in sql and "FROM catalog.schema.inference_logs s" in sql:
+                return pd.DataFrame(
+                    [
+                        {
+                            "total_rows": len(source_frame),
+                            "min_ts": "2026-01-01T00:00:00",
+                            "max_ts": "2026-01-16T00:00:00",
+                            "prediction_mean": 0.5,
+                            "prediction_std": 0.3,
+                            "label_row_count": len(source_frame),
+                        }
+                    ]
+                )
+            if "CAST(MIN(" in sql and "FROM catalog.schema.inference_logs" in sql:
+                return pd.DataFrame(
+                    [{"min_ts": "2026-01-01T00:00:00", "max_ts": "2026-01-16T00:00:00"}]
+                )
+            if "model_landscape_sample_rank" in sql:
+                return source_frame.copy()
+            return None
+
+        def query(self, sql: str, cache: bool = False) -> pd.DataFrame:
+            routed = self._route_source_query(sql)
+            if routed is not None:
+                return routed
+            return super().query(sql, cache=cache)
+
+        def query_params(self, sql: str, params: tuple) -> pd.DataFrame:
+            _assert_valid_sql_params(sql, params)
+            if "FROM model_observability.control_plane.refresh_runs" in sql:
+                if "status = 'running'" in sql and "completed_at IS NULL" in sql:
+                    return pd.DataFrame()
+                if "SELECT DISTINCT run_id" in sql and "status = 'running'" in sql:
+                    return pd.DataFrame(columns=["run_id"])
+                if "status IN (%s)" in sql:
+                    running = [
+                        self.refresh_runs[run_id]
+                        for run_id in reversed(self.run_order)
+                        if self.refresh_runs[run_id]["status"] == "running"
+                    ]
+                    return pd.DataFrame(running)
+                if "SELECT generation_id" in sql:
+                    published = [
+                        {
+                            "generation_id": self.refresh_runs[run_id]["generation_id"],
+                            "published_at": self.refresh_runs[run_id]["published_at"],
+                        }
+                        for run_id in reversed(self.run_order)
+                        if self.refresh_runs[run_id]["published_at"]
+                    ]
+                    return pd.DataFrame(published, columns=["generation_id", "published_at"])
+                return pd.DataFrame(
+                    [self.refresh_runs[run_id] for run_id in reversed(self.run_order)]
+                )
+            if "FROM model_observability.control_plane.monitor_runtime_state" in sql:
+                return pd.DataFrame()
+            if "FROM model_observability.control_plane.daily_quality_profiles" in sql:
+                return pd.DataFrame()
+            routed = self._route_source_query(sql)
+            if routed is not None:
+                return routed
+            return super().query_params(sql, params)
+
+    ticks = iter(
+        [
+            0.0,
+            0.5,
+            4.5,
+            5.5,
+            6.0,
+            10.0,
+            10.5,
+            14.5,
+            15.5,
+            16.0,
+            20.0,
+            20.5,
+            24.5,
+            25.5,
+            26.0,
+        ]
+    )
+    monkeypatch.setattr(refresh_runner_module, "_monotonic", lambda: next(ticks))
+    warehouse = _TimingPersistenceWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+
+    for _ in range(3):
+        batch = run_refresh_cycle(repository, model_key="payments_risk_v1", scope="bootstrap")
+        assert batch.succeeded_models == 1
+
+    recent_runs = repository.get_recent_refresh_runs("payments_risk_v1", limit=10)
+    assert len(recent_runs) == 3
+    for run in recent_runs:
+        assert run["source_metadata_ms"] == 500
+        assert run["daily_profiles_ms"] == 4000
+        assert run["derivation_ms"] == 1000
+        assert run["persistence_ms"] == 500
+        assert run["total_duration_ms"] == 6000
+
+    diagnostics = build_refresh_diagnostics(recent_runs)
+    assert diagnostics["state"] == "ready"
+    assert diagnostics["summary"]["success_rate_pct"] == 100.0
+    assert diagnostics["summary"]["median_duration_ms"] == 6000
+    assert diagnostics["summary"]["dominant_bottleneck"] == "Daily Profiles Bound"
+    assert diagnostics["recent_runs"][0]["bottleneck_category"] == "daily_profiles_bound"
