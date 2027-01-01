@@ -6,7 +6,7 @@ result aggregation — the orchestration heart of the refresh system.
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pandas as pd
 
@@ -15,6 +15,7 @@ from model_landscape.domain.models import (
     InferenceContract,
     MonitorConfig,
     MonitorRuntimeState,
+    RefreshResult,
 )
 from model_landscape.services.refresh_runner import (
     MonitorRefreshResult,
@@ -29,6 +30,7 @@ from model_landscape.services.refresh_runner import (
     _performance_repair_days,
     _schedule_state_after_failure,
     _schedule_state_after_success,
+    run_refresh_cycle,
 )
 
 # ---------------------------------------------------------------------------
@@ -308,3 +310,217 @@ class TestRefreshBatchResult:
         batch = RefreshBatchResult(requested_scope="bootstrap", requested_mode="auto", results=(r,))
         assert batch.models == 1
         assert batch.drift_rows == 0
+
+
+# ---------------------------------------------------------------------------
+# Runner-to-writer daily fact table preservation
+# ---------------------------------------------------------------------------
+
+
+class _RecordingDailyFactRepository:
+    def __init__(
+        self,
+        config: MonitorConfig,
+        frame: pd.DataFrame,
+        *,
+        runtime_state: MonitorRuntimeState | None = None,
+        existing_window_keys: set[tuple[str, str, str, str]] | None = None,
+    ) -> None:
+        self.config = config
+        self.frame = frame
+        self.runtime_state = runtime_state
+        self.existing_window_keys = set(existing_window_keys or set())
+        self.replaced_results: list[tuple[str, RefreshResult]] = []
+        self.appended_results: list[tuple[str, RefreshResult]] = []
+        self.completed_runs: list[dict[str, object]] = []
+        self._run_counter = 0
+
+    def list_monitor_configs(self, status: str = "active") -> list[MonitorConfig]:
+        assert status == "active"
+        return [self.config]
+
+    def get_monitor_runtime_state(self, model_key: str) -> MonitorRuntimeState | None:
+        assert model_key == self.config.model_key
+        return self.runtime_state
+
+    def upsert_monitor_runtime_state(self, state: MonitorRuntimeState) -> None:
+        self.runtime_state = state
+
+    def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
+        assert model_key == self.config.model_key
+        return set(self.existing_window_keys)
+
+    def get_current_incident_state(
+        self, model_key: str
+    ) -> dict[tuple[str, str, str], dict[str, object]]:
+        assert model_key == self.config.model_key
+        return {}
+
+    def load_monitor_frame(
+        self,
+        config: MonitorConfig,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        feature_columns: tuple[str, ...] | None = None,
+        sample_rows_per_day: int | None = None,
+        max_total_rows: int | None = None,
+    ) -> pd.DataFrame:
+        del config, feature_columns, sample_rows_per_day, max_total_rows
+        frame = self.frame.copy()
+        dates = pd.to_datetime(frame["event_ts"]).dt.date
+        if start_date:
+            frame = frame[dates >= pd.Timestamp(start_date).date()]
+        if end_date:
+            frame = frame[dates <= pd.Timestamp(end_date).date()]
+        return frame.reset_index(drop=True)
+
+    def start_refresh_run(self, **kwargs: object) -> str:
+        del kwargs
+        self._run_counter += 1
+        return f"run-{self._run_counter}"
+
+    def complete_refresh_run(self, run_id: str, **kwargs: object) -> None:
+        payload: dict[str, object] = {"run_id": run_id}
+        payload.update(kwargs)
+        self.completed_runs.append(payload)
+
+    def replace_all_refresh_results(
+        self,
+        model_key: str,
+        result: RefreshResult,
+        source_run_id: str | None = None,
+    ) -> None:
+        del source_run_id
+        self.replaced_results.append((model_key, result))
+
+    def append_refresh_result(
+        self,
+        model_key: str,
+        result: RefreshResult,
+        source_run_id: str | None = None,
+    ) -> None:
+        del source_run_id
+        self.appended_results.append((model_key, result))
+
+
+def _four_day_classification_frame() -> pd.DataFrame:
+    start = datetime(2026, 1, 1)
+    predictions_pattern = [0, 1, 1, 0]
+    labels_pattern = [1, 1, 0, 0]
+    rows: list[dict[str, object]] = []
+    for day in range(4):
+        for idx in range(100):
+            rows.append(
+                {
+                    "event_ts": start + timedelta(days=day, minutes=idx),
+                    "prediction": predictions_pattern[idx % 4],
+                    "label": labels_pattern[idx % 4],
+                    "amount": float(idx),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+class TestDailyFactTablePersistence:
+    def test_bootstrap_preserves_class_profiles_and_daily_label_metrics(self) -> None:
+        config = MonitorConfig(
+            model_key="fraud_daily_facts",
+            display_name="Fraud Daily Facts",
+            source_table="catalog.schema.inference",
+            contract=InferenceContract(
+                timestamp_col="event_ts",
+                prediction_col="prediction",
+                label_col="label",
+                feature_columns=("amount",),
+            ),
+            baseline=BaselinePolicy(kind="rolling", n_days=2),
+            problem_type="classification",
+            performance_cadence_preset="daily_7d_repair",
+        )
+        repository = _RecordingDailyFactRepository(config, _four_day_classification_frame())
+
+        batch = run_refresh_cycle(repository, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.models == 1
+        assert len(repository.replaced_results) == 1
+        _, written = repository.replaced_results[0]
+        assert len(written.daily_class_quality_profile_rows) == 16
+        assert len(written.daily_class_feature_profile_rows) == 16
+        assert len(written.daily_label_metric_rows) == 4
+        assert all(
+            row["tp"] == 25 and row["fp"] == 25 and row["fn"] == 25 and row["tn"] == 25
+            for row in written.daily_label_metric_rows
+        )
+
+    def test_incremental_drift_preserves_class_profile_rows(self) -> None:
+        config = MonitorConfig(
+            model_key="fraud_daily_facts",
+            display_name="Fraud Daily Facts",
+            source_table="catalog.schema.inference",
+            contract=InferenceContract(
+                timestamp_col="event_ts",
+                prediction_col="prediction",
+                label_col="label",
+                feature_columns=("amount",),
+            ),
+            baseline=BaselinePolicy(kind="rolling", n_days=2),
+            problem_type="classification",
+            performance_cadence_preset="daily_7d_repair",
+        )
+        state = MonitorRuntimeState(
+            model_key="fraud_daily_facts",
+            bootstrap_status="completed",
+            last_drift_refresh_at="2026-01-03T12:00:00+00:00",
+            next_drift_due_at="2026-01-03T18:00:00+00:00",
+        )
+        repository = _RecordingDailyFactRepository(
+            config,
+            _four_day_classification_frame(),
+            runtime_state=state,
+        )
+
+        batch = run_refresh_cycle(repository, scope="drift_quality")  # type: ignore[arg-type]
+
+        assert batch.models == 1
+        assert len(repository.appended_results) == 1
+        _, written = repository.appended_results[0]
+        assert len(written.daily_class_quality_profile_rows) == 16
+        assert len(written.daily_class_feature_profile_rows) == 16
+
+    def test_performance_repair_persists_label_only_metrics_when_performance_bins_empty(
+        self,
+    ) -> None:
+        config = MonitorConfig(
+            model_key="categorical_label_repair",
+            display_name="Categorical Label Repair",
+            source_table="catalog.schema.inference",
+            contract=InferenceContract(
+                timestamp_col="event_ts",
+                prediction_col="prediction",
+                label_col="label",
+                feature_columns=("channel",),
+                categorical_columns=("channel",),
+            ),
+            baseline=BaselinePolicy(kind="rolling", n_days=2),
+            problem_type="classification",
+            performance_cadence_preset="daily_7d_repair",
+        )
+        frame = _four_day_classification_frame().assign(channel="web")
+        state = MonitorRuntimeState(
+            model_key="categorical_label_repair",
+            bootstrap_status="completed",
+            last_drift_refresh_at="2026-01-04T00:00:00+00:00",
+            next_performance_due_at="2026-01-04T00:00:00+00:00",
+        )
+        repository = _RecordingDailyFactRepository(config, frame, runtime_state=state)
+
+        batch = run_refresh_cycle(repository, scope="performance_repair")  # type: ignore[arg-type]
+
+        assert batch.models == 1
+        assert repository.completed_runs[-1]["status"] == "completed"
+        assert len(repository.appended_results) == 1
+        _, written = repository.appended_results[0]
+        assert written.drift_rows == []
+        assert written.performance_rows == []
+        assert len(written.daily_label_metric_rows) == 4

@@ -3266,3 +3266,221 @@ def test_source_label_metric_fallback_surfaces_access_errors() -> None:
     backend = _label_fallback_backend(loader)
     with pytest.raises(SourceAccessDeniedError):
         backend.get_performance_summary("fraud_model_demo", metric_name="precision")
+
+
+def test_class_filtered_drift_reads_histogram_only_profiles_without_source_fallback() -> None:
+    class _WindowWarehouse(_FakeWarehouse):
+        def query_params(self, sql: str, params: tuple) -> pd.DataFrame:
+            if "FROM comparison_windows" in sql:
+                return pd.DataFrame(
+                    [
+                        {
+                            "window_id": "rolling|2026-01-01|2026-01-01|2026-01-02|2026-01-02",
+                            "model_key": params[0],
+                            "window_grain": "daily",
+                            "window_start": "2026-01-02",
+                            "window_end": "2026-01-02",
+                            "baseline_start": "2026-01-01",
+                            "baseline_end": "2026-01-01",
+                            "baseline_kind": "rolling",
+                        }
+                    ]
+                )
+            return super().query_params(sql, params)
+
+    config = MonitorConfig(
+        model_key="fraud_spark_hist",
+        display_name="Fraud Spark Histogram",
+        source_table="main.model_landscape_demo.inference_logs",
+        contract=InferenceContract(
+            timestamp_col="event_ts",
+            prediction_col="prediction",
+            label_col="label",
+            feature_columns=("amount",),
+        ),
+        baseline=BaselinePolicy(n_days=1),
+    )
+
+    def _forbid_raw_load(*args, **kwargs):
+        raise AssertionError("Raw source fallback must not run when persisted histograms exist")
+
+    def _class_feature_rows(
+        model_id, start_date=None, end_date=None, class_basis=None, class_value=None
+    ):
+        del start_date, end_date
+        return [
+            {
+                "model_key": model_id,
+                "profile_date": "2026-01-01",
+                "class_basis": class_basis,
+                "class_value": class_value,
+                "feature_name": "amount",
+                "feature_kind": "numeric",
+                "row_count": 100,
+                "non_null_count": 100,
+                "null_pct": 0.0,
+                "mean": 0.5,
+                "std": 0.25,
+                "distribution_json": json.dumps(
+                    {"edges": [0, 1, 2], "counts": [100, 0], "sample_values": []}
+                ),
+            },
+            {
+                "model_key": model_id,
+                "profile_date": "2026-01-02",
+                "class_basis": class_basis,
+                "class_value": class_value,
+                "feature_name": "amount",
+                "feature_kind": "numeric",
+                "row_count": 100,
+                "non_null_count": 100,
+                "null_pct": 0.0,
+                "mean": 1.5,
+                "std": 0.25,
+                "distribution_json": json.dumps(
+                    {"edges": [0, 1, 2], "counts": [0, 100], "sample_values": []}
+                ),
+            },
+        ]
+
+    repository = SimpleNamespace(
+        _warehouse=_WindowWarehouse(),
+        table_names=SimpleNamespace(
+            comparison_windows="comparison_windows",
+            drift_metrics="drift_metrics",
+        ),
+        list_monitor_configs=lambda status="active": [config],
+        get_monitor_summary=lambda: pd.DataFrame(),
+        load_monitor_frame=_forbid_raw_load,
+        get_daily_class_feature_profile_rows=_class_feature_rows,
+    )
+    backend = DashboardBackend(repository=_with_published_generation(repository))
+
+    drift = backend.get_drift_results(
+        "fraud_spark_hist",
+        granularity="daily",
+        class_basis="actual",
+        class_value="positive",
+    )
+
+    assert list(drift["feature"]) == ["amount"]
+    assert drift.iloc[0]["period"] == "2026-01-02"
+    assert float(drift.iloc[0]["psi"]) > 10.0
+    assert float(drift.iloc[0]["kl_divergence"]) > 10.0
+    assert float(drift.iloc[0]["js_divergence"]) == pytest.approx(1.0, abs=1e-4)
+    assert int(drift.iloc[0]["ref_count"]) == 100
+    assert int(drift.iloc[0]["cur_count"]) == 100
+
+
+def test_persisted_class_filtered_histogram_drift_matches_source_derived_drift() -> None:
+    import numpy as np
+
+    from model_landscape.analytics.drift import _stable_histogram_edges, compute_feature_drift
+
+    rng = np.random.default_rng(42)
+    baseline_vals = np.concatenate(
+        [rng.normal(10.0, 2.0, size=200), rng.normal(10.2, 2.0, size=200)]
+    )
+    current_vals = np.concatenate(
+        [rng.normal(12.5, 2.5, size=200), rng.normal(13.0, 2.5, size=200)]
+    )
+    canonical_edges = _stable_histogram_edges(baseline_vals, current_vals, n_bins=20)
+    day_slices = [
+        ("2026-01-01", baseline_vals[:200]),
+        ("2026-01-02", baseline_vals[200:]),
+        ("2026-01-03", current_vals[:200]),
+        ("2026-01-04", current_vals[200:]),
+    ]
+
+    persisted_rows: list[dict[str, object]] = []
+    for profile_date, values in day_slices:
+        counts, _ = np.histogram(values, bins=canonical_edges)
+        persisted_rows.append(
+            {
+                "model_key": "fraud_parity",
+                "profile_date": profile_date,
+                "class_basis": "actual",
+                "class_value": "positive",
+                "feature_name": "amount",
+                "feature_kind": "numeric",
+                "row_count": len(values),
+                "non_null_count": len(values),
+                "null_pct": 0.0,
+                "mean": float(np.mean(values)),
+                "std": float(np.std(values, ddof=1)),
+                "distribution_json": json.dumps(
+                    {
+                        "schema_version": 1,
+                        "edges": canonical_edges.tolist(),
+                        "counts": counts.astype(float).tolist(),
+                        "sample_values": [],
+                    }
+                ),
+            }
+        )
+
+    class _WindowWarehouse(_FakeWarehouse):
+        def query_params(self, sql: str, params: tuple) -> pd.DataFrame:
+            if "FROM comparison_windows" in sql:
+                return pd.DataFrame(
+                    [
+                        {
+                            "window_id": "rolling|2026-01-01|2026-01-02|2026-01-03|2026-01-04",
+                            "model_key": params[0],
+                            "window_grain": "daily",
+                            "window_start": "2026-01-03",
+                            "window_end": "2026-01-04",
+                            "baseline_start": "2026-01-01",
+                            "baseline_end": "2026-01-02",
+                            "baseline_kind": "rolling",
+                        }
+                    ]
+                )
+            return super().query_params(sql, params)
+
+    config = MonitorConfig(
+        model_key="fraud_parity",
+        display_name="Fraud Parity",
+        source_table="main.model_landscape_demo.inference_logs",
+        contract=InferenceContract(
+            timestamp_col="event_ts",
+            prediction_col="prediction",
+            label_col="label",
+            feature_columns=("amount",),
+        ),
+        baseline=BaselinePolicy(n_days=2),
+    )
+    repository = SimpleNamespace(
+        _warehouse=_WindowWarehouse(),
+        table_names=SimpleNamespace(
+            comparison_windows="comparison_windows",
+            drift_metrics="drift_metrics",
+        ),
+        list_monitor_configs=lambda status="active": [config],
+        get_monitor_summary=lambda: pd.DataFrame(),
+        get_daily_class_feature_profile_rows=lambda *args, **kwargs: persisted_rows,
+    )
+    backend = DashboardBackend(repository=_with_published_generation(repository))
+
+    persisted_drift = backend.get_drift_results(
+        "fraud_parity",
+        granularity="daily",
+        class_basis="actual",
+        class_value="positive",
+    )
+    source_drift = compute_feature_drift(
+        pd.DataFrame({"amount": baseline_vals}),
+        pd.DataFrame({"amount": current_vals}),
+        ["amount"],
+    )
+
+    assert len(persisted_drift) == 1
+    assert float(persisted_drift.iloc[0]["psi"]) == pytest.approx(
+        float(source_drift.iloc[0]["psi"]), rel=1e-4, abs=1e-5
+    )
+    assert float(persisted_drift.iloc[0]["kl_divergence"]) == pytest.approx(
+        float(source_drift.iloc[0]["kl_divergence"]), rel=1e-4, abs=1e-5
+    )
+    assert float(persisted_drift.iloc[0]["js_divergence"]) == pytest.approx(
+        float(source_drift.iloc[0]["js_divergence"]), rel=1e-4, abs=1e-5
+    )

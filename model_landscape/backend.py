@@ -11,6 +11,11 @@ from time import monotonic
 import numpy as np
 import pandas as pd
 
+from model_landscape.analytics.drift import (
+    NumericHistogram,
+    parse_numeric_histogram,
+    pool_numeric_histograms,
+)
 from model_landscape.analytics.performance import (
     compute_daily_classification_metrics,
     compute_regression_metrics,
@@ -1733,6 +1738,8 @@ class DashboardBackend:
 
         baseline_values: list[float] = []
         current_values: list[float] = []
+        baseline_histograms: list[NumericHistogram] = []
+        current_histograms: list[NumericHistogram] = []
         used_histogram_approximation = False
         baseline_start = bounds["baseline_start"]
         baseline_end = bounds["baseline_end"]
@@ -1742,18 +1749,37 @@ class DashboardBackend:
             profile_date = str(row.get("profile_date") or "")
             payload = _safe_json_dict(row.get("distribution_json"))
             sample_values = _safe_json_list(payload.get("sample_values"))
-            if not sample_values:
-                sample_values = _approximate_histogram_values(
-                    _safe_json_list(payload.get("edges")),
-                    _safe_json_list(payload.get("counts")),
-                )
-                used_histogram_approximation = used_histogram_approximation or bool(sample_values)
-            if not sample_values:
-                continue
+            histogram = parse_numeric_histogram(payload) if not sample_values else None
             if baseline_start <= profile_date <= baseline_end:
-                baseline_values.extend(sample_values)
+                if sample_values:
+                    baseline_values.extend(sample_values)
+                elif histogram is not None:
+                    baseline_histograms.append(histogram)
             elif window_start <= profile_date <= window_end:
-                current_values.extend(sample_values)
+                if sample_values:
+                    current_values.extend(sample_values)
+                elif histogram is not None:
+                    current_histograms.append(histogram)
+        if baseline_histograms:
+            pooled_baseline, _ = pool_numeric_histograms(baseline_histograms)
+            if pooled_baseline is not None:
+                approx_baseline = _approximate_histogram_values(
+                    pooled_baseline.edges.tolist(),
+                    pooled_baseline.counts.tolist(),
+                )
+                if approx_baseline:
+                    baseline_values.extend(approx_baseline)
+                    used_histogram_approximation = True
+        if current_histograms:
+            pooled_current, _ = pool_numeric_histograms(current_histograms)
+            if pooled_current is not None:
+                approx_current = _approximate_histogram_values(
+                    pooled_current.edges.tolist(),
+                    pooled_current.counts.tolist(),
+                )
+                if approx_current:
+                    current_values.extend(approx_current)
+                    used_histogram_approximation = True
         return (
             pd.Series(baseline_values, dtype=float),
             pd.Series(current_values, dtype=float),

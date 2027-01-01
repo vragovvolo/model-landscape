@@ -2650,6 +2650,60 @@ class ControlPlaneRepository:
             return []
         return [row.to_dict() for _, row in frame.iterrows()]
 
+    def get_incident_history(
+        self, model_key: str, *, before_window_end: str | None = None
+    ) -> list[dict[str, Any]]:
+        generation_id = self.get_latest_published_generation_id(model_key)
+        if not generation_id:
+            return []
+        filters = ["model_key = %s", "source_run_id = %s"]
+        params: list[object] = [model_key, generation_id]
+        if before_window_end:
+            filters.append("window_end < CAST(%s AS DATE)")
+            params.append(before_window_end)
+        frame = self._warehouse.query_params(
+            f"""
+            SELECT
+                model_key,
+                feature_name,
+                metric_name,
+                event_type,
+                severity,
+                status,
+                metric_value,
+                window_id,
+                CAST(window_start AS STRING) AS window_start,
+                CAST(window_end AS STRING) AS window_end,
+                CAST(baseline_start AS STRING) AS baseline_start,
+                CAST(baseline_end AS STRING) AS baseline_end,
+                CAST(observed_at AS STRING) AS observed_at
+            FROM {self._table_names.incident_history}
+            WHERE {" AND ".join(filters)}
+            ORDER BY window_end ASC, observed_at ASC
+            """,
+            tuple(params),
+        )
+        if frame.empty:
+            return []
+        return [
+            {
+                "model_key": _as_text(row.get("model_key")),
+                "feature_name": _as_text(row.get("feature_name")),
+                "metric_name": _as_text(row.get("metric_name")),
+                "event_type": _as_text(row.get("event_type")),
+                "severity": _as_text(row.get("severity")),
+                "status": _as_text(row.get("status")),
+                "metric_value": float(row.get("metric_value") or 0.0),
+                "window_id": _as_text(row.get("window_id")),
+                "window_start": _as_text(row.get("window_start"))[:10],
+                "window_end": _as_text(row.get("window_end"))[:10],
+                "baseline_start": _as_text(row.get("baseline_start"))[:10],
+                "baseline_end": _as_text(row.get("baseline_end"))[:10],
+                "observed_at": _as_text(row.get("observed_at")),
+            }
+            for _, row in frame.iterrows()
+        ]
+
     def get_recent_incident_history(self, model_key: str, limit: int = 10) -> list[dict[str, Any]]:
         generation_id = self.get_latest_published_generation_id(model_key)
         if not generation_id:
@@ -3213,37 +3267,46 @@ class ControlPlaneRepository:
             )
             for row in result.performance_rows
         }
+        window_ids = {
+            _as_text(row.get("window_id"))
+            for row in result.window_rows
+            if _as_text(row.get("window_id"))
+        }
         quality_windows = {_as_text(row.get("window_id")) for row in result.quality_history_rows}
-        incident_history_windows = {
-            _as_text(row.get("window_id")) for row in result.incident_history_rows
+        incident_history_windows = window_ids | {
+            _as_text(row.get("window_id"))
+            for row in result.incident_history_rows
+            if _as_text(row.get("window_id"))
         }
         daily_quality_dates = {
-            _as_text(row.get("profile_date")) for row in result.daily_quality_profile_rows
+            _as_text(row.get("profile_date"))
+            for row in result.daily_quality_profile_rows
+            if _as_text(row.get("profile_date"))
         }
-        daily_class_quality_keys = {
-            (
-                _as_text(row.get("profile_date")),
-                _as_text(row.get("class_basis")),
-                _as_text(row.get("class_value")),
-            )
+        daily_class_quality_dates = daily_quality_dates | {
+            _as_text(row.get("profile_date"))
             for row in result.daily_class_quality_profile_rows
+            if _as_text(row.get("profile_date"))
         }
         daily_feature_dates = {
-            _as_text(row.get("profile_date")) for row in result.daily_feature_profile_rows
+            _as_text(row.get("profile_date"))
+            for row in result.daily_feature_profile_rows
+            if _as_text(row.get("profile_date"))
         }
-        daily_class_feature_keys = {
-            (
-                _as_text(row.get("profile_date")),
-                _as_text(row.get("class_basis")),
-                _as_text(row.get("class_value")),
-            )
+        daily_class_feature_dates = daily_feature_dates | {
+            _as_text(row.get("profile_date"))
             for row in result.daily_class_feature_profile_rows
+            if _as_text(row.get("profile_date"))
         }
         daily_performance_dates = {
-            _as_text(row.get("profile_date")) for row in result.daily_performance_profile_rows
+            _as_text(row.get("profile_date"))
+            for row in result.daily_performance_profile_rows
+            if _as_text(row.get("profile_date"))
         }
         daily_label_metric_dates = {
-            _as_text(row.get("profile_date")) for row in result.daily_label_metric_rows
+            _as_text(row.get("profile_date"))
+            for row in result.daily_label_metric_rows
+            if _as_text(row.get("profile_date"))
         }
 
         for baseline_start, baseline_end, window_start, window_end in drift_windows:
@@ -3272,7 +3335,7 @@ class ControlPlaneRepository:
                 (model_key, generation_id, window_start, window_end),
             )
 
-        for window_id in {_as_text(row.get("window_id")) for row in result.window_rows}:
+        for window_id in window_ids:
             self._warehouse.execute_params(
                 f"DELETE FROM {self._table_names.comparison_windows} WHERE model_key = %s AND source_run_id = %s AND window_id = %s",
                 (model_key, generation_id, window_id),
@@ -3296,17 +3359,10 @@ class ControlPlaneRepository:
                 (model_key, generation_id, profile_date),
             )
 
-        for profile_date, class_basis, class_value in daily_class_quality_keys:
+        for profile_date in daily_class_quality_dates:
             self._warehouse.execute_params(
-                f"""
-                DELETE FROM {self._table_names.daily_class_quality_profiles}
-                WHERE model_key = %s
-                  AND source_run_id = %s
-                  AND profile_date = CAST(%s AS DATE)
-                  AND class_basis = %s
-                  AND class_value = %s
-                """,
-                (model_key, generation_id, profile_date, class_basis, class_value),
+                f"DELETE FROM {self._table_names.daily_class_quality_profiles} WHERE model_key = %s AND source_run_id = %s AND profile_date = CAST(%s AS DATE)",
+                (model_key, generation_id, profile_date),
             )
 
         for profile_date in daily_feature_dates:
@@ -3315,17 +3371,10 @@ class ControlPlaneRepository:
                 (model_key, generation_id, profile_date),
             )
 
-        for profile_date, class_basis, class_value in daily_class_feature_keys:
+        for profile_date in daily_class_feature_dates:
             self._warehouse.execute_params(
-                f"""
-                DELETE FROM {self._table_names.daily_class_feature_profiles}
-                WHERE model_key = %s
-                  AND source_run_id = %s
-                  AND profile_date = CAST(%s AS DATE)
-                  AND class_basis = %s
-                  AND class_value = %s
-                """,
-                (model_key, generation_id, profile_date, class_basis, class_value),
+                f"DELETE FROM {self._table_names.daily_class_feature_profiles} WHERE model_key = %s AND source_run_id = %s AND profile_date = CAST(%s AS DATE)",
+                (model_key, generation_id, profile_date),
             )
 
         for profile_date in daily_performance_dates:
@@ -3340,7 +3389,20 @@ class ControlPlaneRepository:
                 (model_key, generation_id, profile_date),
             )
 
-        if result.incident_rows or result.incident_history_rows:
+        should_replace_incidents = bool(result.incident_rows or result.incident_history_rows)
+        if not should_replace_incidents and result.window_rows:
+            max_result_window_end = max(
+                (_as_text(row.get("window_end")) for row in result.window_rows),
+                default="",
+            )
+            max_persisted_window_end = max(
+                (str(key[3]) for key in self.get_existing_window_keys(model_key)),
+                default="",
+            )
+            should_replace_incidents = not max_persisted_window_end or (
+                bool(max_result_window_end) and max_result_window_end >= max_persisted_window_end
+            )
+        if should_replace_incidents:
             self._warehouse.execute_params(
                 f"DELETE FROM {self._table_names.incidents} WHERE model_key = %s AND source_run_id = %s",
                 (model_key, generation_id),

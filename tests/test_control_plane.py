@@ -3931,3 +3931,115 @@ def test_real_warehouse_describe_table_and_control_plane_handle_hyphenated_table
     assert f"DESCRIBE TABLE {quoted_labels}" in executed_queries
     assert all("prod-cat.ml-schema.inference-logs" not in sql for sql in executed_queries)
     assert all("prod-cat.ml-schema.ext-labels" not in sql for sql in executed_queries)
+
+
+def test_append_refresh_result_incident_and_class_profile_delete_semantics() -> None:
+    # Latest-window false-alarm clear deletes incident_history for window_rows and clears incidents.
+    warehouse = FakeWarehouse()
+    warehouse.comparison_window_rows = [
+        {
+            "baseline_start": "2026-01-01",
+            "baseline_end": "2026-01-02",
+            "window_start": "2026-01-03",
+            "window_end": "2026-01-04",
+        }
+    ]
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+    repository.append_refresh_result(
+        "payments_risk_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            incident_history_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-2026-01-04",
+                    "model_key": "payments_risk_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-03",
+                    "window_end": "2026-01-04",
+                    "baseline_start": "2026-01-01",
+                    "baseline_end": "2026-01-02",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-04T21:00:00+00:00",
+                }
+            ],
+            daily_quality_profile_rows=[
+                {
+                    "model_key": "payments_risk_v1",
+                    "profile_date": "2026-01-04",
+                    "row_count": 100,
+                    "prediction_mean": 0.5,
+                    "prediction_std": 0.1,
+                    "null_rates": "{}",
+                    "label_row_count": 100,
+                    "computed_at": "2026-01-04T21:00:00+00:00",
+                }
+            ],
+        ),
+        source_run_id="run-clear",
+    )
+
+    assert any(
+        "DELETE FROM model_observability.control_plane.incident_history" in sql
+        and params[-1] == "w-2026-01-04"
+        for sql, params in warehouse.executed_params
+    )
+    assert any(
+        "DELETE FROM model_observability.control_plane.incidents" in sql
+        for sql, _ in warehouse.executed_params
+    )
+    class_quality_deletes = [
+        sql
+        for sql, _ in warehouse.executed_params
+        if "DELETE FROM model_observability.control_plane.daily_class_quality_profiles" in sql
+    ]
+    assert class_quality_deletes
+    assert all("class_basis" not in sql for sql in class_quality_deletes)
+
+    # Pure interior-gap heal (window_end < persisted latest) must NOT clear incidents.
+    gap_warehouse = FakeWarehouse()
+    gap_warehouse.comparison_window_rows = [
+        {
+            "baseline_start": "2026-01-07",
+            "baseline_end": "2026-01-08",
+            "window_start": "2026-01-09",
+            "window_end": "2026-01-10",
+        }
+    ]
+    gap_repo = ControlPlaneRepository(
+        warehouse=gap_warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+    gap_repo.append_refresh_result(
+        "payments_risk_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            incident_history_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-2026-01-06",
+                    "model_key": "payments_risk_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-05",
+                    "window_end": "2026-01-06",
+                    "baseline_start": "2026-01-03",
+                    "baseline_end": "2026-01-04",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-15T12:00:00+00:00",
+                }
+            ],
+        ),
+        source_run_id="run-gap",
+    )
+
+    assert not any(
+        "DELETE FROM model_observability.control_plane.incidents" in sql
+        for sql, _ in gap_warehouse.executed_params
+    )
