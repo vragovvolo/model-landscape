@@ -20,9 +20,7 @@ from pyspark.sql.types import (
 )
 from pyspark.sql.utils import is_remote
 
-from model_landscape.analytics.drift import (
-    EPSILON,
-)
+from model_landscape.analytics.drift import EPSILON, HISTOGRAM_SCHEMA_VERSION
 from model_landscape.analytics.performance import compute_bin_edges
 from model_landscape.config import settings
 from model_landscape.domain.models import MonitorConfig, RefreshResult
@@ -460,6 +458,7 @@ _NULL_RATE_SCHEMA = MapType(StringType(), DoubleType(), True)
 _CATEGORICAL_COUNTS_SCHEMA = MapType(StringType(), DoubleType(), True)
 _NUMERIC_DISTRIBUTION_SCHEMA = StructType(
     [
+        StructField("schema_version", LongType(), True),
         StructField("edges", ArrayType(DoubleType()), True),
         StructField("counts", ArrayType(DoubleType()), True),
         StructField("sample_values", ArrayType(DoubleType()), True),
@@ -1507,6 +1506,58 @@ class SparkRefreshRepository(ControlPlaneRepository):
             }
         return state
 
+    def get_incident_history(
+        self, model_key: str, *, before_window_end: str | None = None
+    ) -> list[dict[str, Any]]:
+        generation_id = self.get_latest_published_generation_id(model_key)
+        if not generation_id:
+            return []
+        try:
+            frame = self._read_table(self._table_names.incident_history).filter(
+                (F.col("model_key") == F.lit(model_key))
+                & (F.col("source_run_id") == F.lit(generation_id))
+            )
+            if before_window_end:
+                frame = frame.filter(F.col("window_end") < F.to_date(F.lit(before_window_end)))
+            rows = _iter_local_rows(
+                frame.select(
+                    "model_key",
+                    "feature_name",
+                    "metric_name",
+                    "event_type",
+                    "severity",
+                    "status",
+                    "metric_value",
+                    "window_id",
+                    F.date_format(F.col("window_start"), "yyyy-MM-dd").alias("window_start"),
+                    F.date_format(F.col("window_end"), "yyyy-MM-dd").alias("window_end"),
+                    F.date_format(F.col("baseline_start"), "yyyy-MM-dd").alias("baseline_start"),
+                    F.date_format(F.col("baseline_end"), "yyyy-MM-dd").alias("baseline_end"),
+                    F.col("observed_at").cast("string").alias("observed_at"),
+                ).orderBy("window_end", "observed_at")
+            )
+        except Exception as error:
+            logger.warning("Could not read incident history for %s: %s", model_key, error)
+            return []
+        return [
+            {
+                "model_key": str(row.get("model_key") or ""),
+                "feature_name": str(row.get("feature_name") or ""),
+                "metric_name": str(row.get("metric_name") or ""),
+                "event_type": str(row.get("event_type") or ""),
+                "severity": str(row.get("severity") or ""),
+                "status": str(row.get("status") or ""),
+                "metric_value": float(row.get("metric_value") or 0.0),
+                "window_id": str(row.get("window_id") or ""),
+                "window_start": str(row.get("window_start") or ""),
+                "window_end": str(row.get("window_end") or ""),
+                "baseline_start": str(row.get("baseline_start") or ""),
+                "baseline_end": str(row.get("baseline_end") or ""),
+                "observed_at": str(row.get("observed_at") or ""),
+            }
+            for row in rows
+        ]
+
     def build_daily_profiles(
         self,
         config: MonitorConfig,
@@ -1711,37 +1762,104 @@ class SparkRefreshRepository(ControlPlaneRepository):
             .withColumn("baseline_end", F.to_date(F.col("baseline_end")))
         )
 
+    def _load_persisted_daily_profile_df(
+        self,
+        *,
+        table_name: str,
+        schema: StructType,
+        model_key: str,
+        start_date: str,
+        end_date: str,
+        row_kind: str,
+    ) -> DataFrame:
+        generation_id = self.get_latest_published_generation_id(model_key)
+        if not generation_id:
+            return self._typed_df_from_rows(
+                [],
+                schema=schema,
+                date_columns=("profile_date",),
+                default_model_key=model_key,
+                row_kind=row_kind,
+            )
+        return (
+            self._read_table(table_name)
+            .filter(F.col("model_key") == F.lit(model_key))
+            .filter(F.col("source_run_id") == F.lit(generation_id))
+            .filter(F.col("profile_date") >= F.to_date(F.lit(start_date)))
+            .filter(F.col("profile_date") <= F.to_date(F.lit(end_date)))
+            .select(*schema.fieldNames())
+        )
+
     def _load_persisted_daily_quality_profile_df(
         self, model_key: str, start_date: str, end_date: str
     ) -> DataFrame:
-        return (
-            self._read_table(self._table_names.daily_quality_profiles)
-            .filter(F.col("model_key") == F.lit(model_key))
-            .filter(F.col("profile_date") >= F.to_date(F.lit(start_date)))
-            .filter(F.col("profile_date") <= F.to_date(F.lit(end_date)))
-            .select(*QUALITY_PROFILE_SCHEMA.fieldNames())
+        return self._load_persisted_daily_profile_df(
+            table_name=self._table_names.daily_quality_profiles,
+            schema=QUALITY_PROFILE_SCHEMA,
+            model_key=model_key,
+            start_date=start_date,
+            end_date=end_date,
+            row_kind="daily_quality_profile_persisted",
+        )
+
+    def _load_persisted_daily_class_quality_profile_df(
+        self, model_key: str, start_date: str, end_date: str
+    ) -> DataFrame:
+        return self._load_persisted_daily_profile_df(
+            table_name=self._table_names.daily_class_quality_profiles,
+            schema=CLASS_QUALITY_PROFILE_SCHEMA,
+            model_key=model_key,
+            start_date=start_date,
+            end_date=end_date,
+            row_kind="daily_class_quality_profile_persisted",
         )
 
     def _load_persisted_daily_feature_profile_df(
         self, model_key: str, start_date: str, end_date: str
     ) -> DataFrame:
-        return (
-            self._read_table(self._table_names.daily_feature_profiles)
-            .filter(F.col("model_key") == F.lit(model_key))
-            .filter(F.col("profile_date") >= F.to_date(F.lit(start_date)))
-            .filter(F.col("profile_date") <= F.to_date(F.lit(end_date)))
-            .select(*FEATURE_PROFILE_SCHEMA.fieldNames())
+        return self._load_persisted_daily_profile_df(
+            table_name=self._table_names.daily_feature_profiles,
+            schema=FEATURE_PROFILE_SCHEMA,
+            model_key=model_key,
+            start_date=start_date,
+            end_date=end_date,
+            row_kind="daily_feature_profile_persisted",
+        )
+
+    def _load_persisted_daily_class_feature_profile_df(
+        self, model_key: str, start_date: str, end_date: str
+    ) -> DataFrame:
+        return self._load_persisted_daily_profile_df(
+            table_name=self._table_names.daily_class_feature_profiles,
+            schema=CLASS_FEATURE_PROFILE_SCHEMA,
+            model_key=model_key,
+            start_date=start_date,
+            end_date=end_date,
+            row_kind="daily_class_feature_profile_persisted",
         )
 
     def _load_persisted_daily_performance_profile_df(
         self, model_key: str, start_date: str, end_date: str
     ) -> DataFrame:
-        return (
-            self._read_table(self._table_names.daily_performance_profiles)
-            .filter(F.col("model_key") == F.lit(model_key))
-            .filter(F.col("profile_date") >= F.to_date(F.lit(start_date)))
-            .filter(F.col("profile_date") <= F.to_date(F.lit(end_date)))
-            .select(*PERFORMANCE_PROFILE_SCHEMA.fieldNames())
+        return self._load_persisted_daily_profile_df(
+            table_name=self._table_names.daily_performance_profiles,
+            schema=PERFORMANCE_PROFILE_SCHEMA,
+            model_key=model_key,
+            start_date=start_date,
+            end_date=end_date,
+            row_kind="daily_performance_profile_persisted",
+        )
+
+    def _load_persisted_daily_label_metric_df(
+        self, model_key: str, start_date: str, end_date: str
+    ) -> DataFrame:
+        return self._load_persisted_daily_profile_df(
+            table_name=self._table_names.daily_label_metrics,
+            schema=DAILY_LABEL_METRIC_SCHEMA,
+            model_key=model_key,
+            start_date=start_date,
+            end_date=end_date,
+            row_kind="daily_label_metric_persisted",
         )
 
     def _merge_profile_df(
@@ -2060,37 +2178,46 @@ class SparkRefreshRepository(ControlPlaneRepository):
             )
             for row in result.performance_rows
         }
+        window_ids = {
+            str(row.get("window_id") or "")
+            for row in result.window_rows
+            if str(row.get("window_id") or "")
+        }
         quality_windows = {str(row.get("window_id") or "") for row in result.quality_history_rows}
-        incident_history_windows = {
-            str(row.get("window_id") or "") for row in result.incident_history_rows
+        incident_history_windows = window_ids | {
+            str(row.get("window_id") or "")
+            for row in result.incident_history_rows
+            if str(row.get("window_id") or "")
         }
         daily_quality_dates = {
-            str(row.get("profile_date") or "") for row in result.daily_quality_profile_rows
+            str(row.get("profile_date") or "")
+            for row in result.daily_quality_profile_rows
+            if str(row.get("profile_date") or "")
         }
-        daily_class_quality_keys = {
-            (
-                str(row.get("profile_date") or ""),
-                str(row.get("class_basis") or ""),
-                str(row.get("class_value") or ""),
-            )
+        daily_class_quality_dates = daily_quality_dates | {
+            str(row.get("profile_date") or "")
             for row in result.daily_class_quality_profile_rows
+            if str(row.get("profile_date") or "")
         }
         daily_feature_dates = {
-            str(row.get("profile_date") or "") for row in result.daily_feature_profile_rows
+            str(row.get("profile_date") or "")
+            for row in result.daily_feature_profile_rows
+            if str(row.get("profile_date") or "")
         }
-        daily_class_feature_keys = {
-            (
-                str(row.get("profile_date") or ""),
-                str(row.get("class_basis") or ""),
-                str(row.get("class_value") or ""),
-            )
+        daily_class_feature_dates = daily_feature_dates | {
+            str(row.get("profile_date") or "")
             for row in result.daily_class_feature_profile_rows
+            if str(row.get("profile_date") or "")
         }
         daily_performance_dates = {
-            str(row.get("profile_date") or "") for row in result.daily_performance_profile_rows
+            str(row.get("profile_date") or "")
+            for row in result.daily_performance_profile_rows
+            if str(row.get("profile_date") or "")
         }
         daily_label_metric_dates = {
-            str(row.get("profile_date") or "") for row in result.daily_label_metric_rows
+            str(row.get("profile_date") or "")
+            for row in result.daily_label_metric_rows
+            if str(row.get("profile_date") or "")
         }
         _delete_composite_windows(
             self._table_names.drift_metrics,
@@ -2105,7 +2232,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
         _delete_string_values(
             self._table_names.comparison_windows,
             "window_id",
-            {str(row.get("window_id") or "") for row in result.window_rows},
+            window_ids,
         )
         _delete_string_values(self._table_names.quality_history, "window_id", quality_windows)
         _delete_string_values(
@@ -2114,47 +2241,19 @@ class SparkRefreshRepository(ControlPlaneRepository):
         _delete_date_values(
             self._table_names.daily_quality_profiles, "profile_date", daily_quality_dates
         )
-        if daily_class_quality_keys:
-            predicates = [
-                "("
-                + " AND ".join(
-                    [
-                        f"profile_date = {_sql_date_literal(profile_date)}",
-                        f"class_basis = {_sql_string_literal(class_basis)}",
-                        f"class_value = {_sql_string_literal(class_value)}",
-                    ]
-                )
-                + ")"
-                for profile_date, class_basis, class_value in sorted(daily_class_quality_keys)
-                if profile_date and class_basis and class_value
-            ]
-            if predicates:
-                self._delete_where(
-                    self._table_names.daily_class_quality_profiles,
-                    f"{model_key_predicate} AND (" + " OR ".join(predicates) + ")",
-                )
+        _delete_date_values(
+            self._table_names.daily_class_quality_profiles,
+            "profile_date",
+            daily_class_quality_dates,
+        )
         _delete_date_values(
             self._table_names.daily_feature_profiles, "profile_date", daily_feature_dates
         )
-        if daily_class_feature_keys:
-            predicates = [
-                "("
-                + " AND ".join(
-                    [
-                        f"profile_date = {_sql_date_literal(profile_date)}",
-                        f"class_basis = {_sql_string_literal(class_basis)}",
-                        f"class_value = {_sql_string_literal(class_value)}",
-                    ]
-                )
-                + ")"
-                for profile_date, class_basis, class_value in sorted(daily_class_feature_keys)
-                if profile_date and class_basis and class_value
-            ]
-            if predicates:
-                self._delete_where(
-                    self._table_names.daily_class_feature_profiles,
-                    f"{model_key_predicate} AND (" + " OR ".join(predicates) + ")",
-                )
+        _delete_date_values(
+            self._table_names.daily_class_feature_profiles,
+            "profile_date",
+            daily_class_feature_dates,
+        )
         _delete_date_values(
             self._table_names.daily_performance_profiles, "profile_date", daily_performance_dates
         )
@@ -2162,7 +2261,20 @@ class SparkRefreshRepository(ControlPlaneRepository):
             self._table_names.daily_label_metrics, "profile_date", daily_label_metric_dates
         )
 
-        if result.incident_rows or result.incident_history_rows:
+        should_replace_incidents = bool(result.incident_rows or result.incident_history_rows)
+        if not should_replace_incidents and result.window_rows:
+            max_result_window_end = max(
+                (str(row.get("window_end") or "") for row in result.window_rows),
+                default="",
+            )
+            max_persisted_window_end = max(
+                (str(key[3]) for key in self.get_existing_window_keys(model_key)),
+                default="",
+            )
+            should_replace_incidents = not max_persisted_window_end or (
+                bool(max_result_window_end) and max_result_window_end >= max_persisted_window_end
+            )
+        if should_replace_incidents:
             self._delete_where(
                 self._table_names.incidents,
                 model_key_predicate,
@@ -2712,6 +2824,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
         if not numeric_features:
             return []
         empty_array = F.array().cast(ArrayType(DoubleType()))
+        schema_version = F.col("_distribution_payload.schema_version")
         numeric_df = (
             feature_df.filter(F.col("feature_kind") == F.lit("numeric"))
             .filter(F.col("feature_name").isin(list(numeric_features)))
@@ -2719,6 +2832,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
                 "_distribution_payload",
                 F.from_json(F.col("distribution_json"), _NUMERIC_DISTRIBUTION_SCHEMA),
             )
+            .filter(schema_version.isNull() | (schema_version == F.lit(HISTOGRAM_SCHEMA_VERSION)))
             .withColumn(
                 "_hist_edges",
                 F.when(
@@ -3004,6 +3118,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
         prior_open_incidents: dict[tuple[str, str, str], dict[str, Any]] | None = None,
         include_drift_quality: bool = True,
         include_performance: bool = True,
+        scope: str | None = None,
     ) -> RefreshResult:
         metadata_df = self._metadata_df(metadata_list, default_model_key=config.model_key)
         current_quality_df = self._daily_quality_profile_df_from_rows(
@@ -3022,8 +3137,8 @@ class SparkRefreshRepository(ControlPlaneRepository):
         quality_df = current_quality_df
         feature_df = current_feature_df
         performance_df = current_performance_df
-        if derivation_start and derivation_end:
-            if include_drift_quality:
+        if scope != "bootstrap" and derivation_start and derivation_end:
+            if include_drift_quality or include_performance:
                 quality_df = self._merge_profile_df(
                     persisted_df=self._load_persisted_daily_quality_profile_df(
                         config.model_key, derivation_start, derivation_end
@@ -3031,6 +3146,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
                     current_df=current_quality_df,
                     key_columns=("profile_date",),
                 )
+            if include_drift_quality:
                 feature_df = self._merge_profile_df(
                     persisted_df=self._load_persisted_daily_feature_profile_df(
                         config.model_key, derivation_start, derivation_end
@@ -3498,6 +3614,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
         for profile_date in sorted(feature_stats):
             row = feature_stats[profile_date]
             distribution_payload = {
+                "schema_version": HISTOGRAM_SCHEMA_VERSION,
                 "edges": [round(float(value), 6) for value in edges],
                 "counts": [
                     round(float(value), 6)

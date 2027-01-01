@@ -8,11 +8,17 @@ import numpy as np
 import pandas as pd
 
 from model_landscape.analytics.drift import (
+    HISTOGRAM_SCHEMA_VERSION,
+    NumericHistogram,
     compute_categorical_distribution_metrics,
     compute_feature_drift,
+    compute_histogram_distribution_metrics,
     compute_js,
     compute_kl,
     compute_psi,
+    histogram_edges_compatible,
+    parse_numeric_histogram,
+    pool_numeric_histograms,
 )
 from model_landscape.analytics.performance import (
     compute_bin_edges,
@@ -484,13 +490,19 @@ def _serialize_numeric_distribution(
     if len(histogram_values) == 1:
         value = float(histogram_values[0])
         return json.dumps(
-            {"edges": [value, value], "counts": [1], "sample_values": [round(value, 6)]}
+            {
+                "schema_version": HISTOGRAM_SCHEMA_VERSION,
+                "edges": [value, value],
+                "counts": [1],
+                "sample_values": [round(value, 6)],
+            }
         )
     edges = compute_bin_edges(histogram_values, n_bins=min(n_bins, max(2, len(histogram_values))))
     counts, _ = np.histogram(histogram_values, bins=edges)
     sample_values = [round(float(value), 6) for value in histogram_values[:sample_limit].tolist()]
     return json.dumps(
         {
+            "schema_version": HISTOGRAM_SCHEMA_VERSION,
             "edges": [round(float(edge), 6) for edge in edges.tolist()],
             "counts": [int(count) for count in counts.tolist()],
             "sample_values": sample_values,
@@ -601,20 +613,34 @@ def _aggregate_numeric_profile_rows(rows: list[dict[str, Any]]) -> dict[str, Any
         sample_std=True,
         population_output=True,
     )
+    histograms: list[NumericHistogram] = []
     sample_values: list[float] = []
+    all_rows_have_samples = bool(rows)
     for row in rows:
+        row_non_null = int(row.get("non_null_count", 0) or 0)
         try:
             payload = json.loads(str(row.get("distribution_json") or "{}"))
         except json.JSONDecodeError:
             payload = {}
         if not isinstance(payload, dict):
+            if row_non_null > 0:
+                all_rows_have_samples = False
             continue
+        histogram = parse_numeric_histogram(payload)
+        if histogram is not None:
+            histograms.append(histogram)
         raw_values = payload.get("sample_values") or []
+        row_samples: list[float] = []
         if isinstance(raw_values, list):
             for value in raw_values:
                 numeric = _safe_float(value)
                 if numeric is not None:
-                    sample_values.append(numeric)
+                    row_samples.append(numeric)
+        if row_samples:
+            sample_values.extend(row_samples)
+        elif row_non_null > 0 or histogram is not None:
+            all_rows_have_samples = False
+    pooled_histogram, edges_compatible = pool_numeric_histograms(histograms)
     return {
         "row_count": total_rows,
         "non_null_count": non_null_count,
@@ -624,6 +650,9 @@ def _aggregate_numeric_profile_rows(rows: list[dict[str, Any]]) -> dict[str, Any
         "mean": mean,
         "std": std,
         "sample_values": _downsample_numeric_values(sample_values),
+        "all_rows_have_samples": all_rows_have_samples,
+        "histogram": pooled_histogram,
+        "histogram_edges_compatible": edges_compatible,
         "count": count,
     }
 
@@ -783,10 +812,48 @@ def _derive_drift_rows(
                 continue
             baseline_stats = _aggregate_numeric_profile_rows(baseline_rows)
             current_stats = _aggregate_numeric_profile_rows(current_rows)
+            ref_hist: NumericHistogram | None = baseline_stats["histogram"]
+            cur_hist: NumericHistogram | None = current_stats["histogram"]
             ref_samples = baseline_stats["sample_values"]
             cur_samples = current_stats["sample_values"]
-            if len(ref_samples) < 2 or len(cur_samples) < 2:
+            has_usable_samples = len(ref_samples) >= 2 and len(cur_samples) >= 2
+            histograms_exact = (
+                ref_hist is not None
+                and cur_hist is not None
+                and bool(baseline_stats["histogram_edges_compatible"])
+                and bool(current_stats["histogram_edges_compatible"])
+                and histogram_edges_compatible(ref_hist.edges, cur_hist.edges)
+            )
+            if histograms_exact and ref_hist is not None and cur_hist is not None:
+                psi, kl_divergence, js_divergence = compute_histogram_distribution_metrics(
+                    ref_hist, cur_hist
+                )
+            elif (
+                has_usable_samples
+                and bool(baseline_stats["all_rows_have_samples"])
+                and bool(current_stats["all_rows_have_samples"])
+            ):
+                psi = compute_psi(ref_samples, cur_samples)
+                kl_divergence = compute_kl(ref_samples, cur_samples)
+                js_divergence = compute_js(ref_samples, cur_samples)
+            elif ref_hist is not None and cur_hist is not None:
+                psi, kl_divergence, js_divergence = compute_histogram_distribution_metrics(
+                    ref_hist, cur_hist
+                )
+            elif has_usable_samples:
+                psi = compute_psi(ref_samples, cur_samples)
+                kl_divergence = compute_kl(ref_samples, cur_samples)
+                js_divergence = compute_js(ref_samples, cur_samples)
+            else:
                 continue
+            if any(np.isnan(value) for value in (psi, kl_divergence, js_divergence)):
+                continue
+            ref_count = int(baseline_stats["non_null_count"])
+            if ref_count <= 0 and ref_hist is not None:
+                ref_count = int(round(ref_hist.total_count))
+            cur_count = int(current_stats["non_null_count"])
+            if cur_count <= 0 and cur_hist is not None:
+                cur_count = int(round(cur_hist.total_count))
             rows.extend(
                 [
                     {
@@ -813,14 +880,14 @@ def _derive_drift_rows(
                         else float("nan"),
                         "ref_null_pct": baseline_stats["null_pct"],
                         "cur_null_pct": current_stats["null_pct"],
-                        "ref_count": int(baseline_stats["non_null_count"]),
-                        "cur_count": int(current_stats["non_null_count"]),
+                        "ref_count": ref_count,
+                        "cur_count": cur_count,
                         "computed_at": computed_at,
                     }
                     for metric_name, metric_value in (
-                        ("psi", compute_psi(ref_samples, cur_samples)),
-                        ("kl_divergence", compute_kl(ref_samples, cur_samples)),
-                        ("js_divergence", compute_js(ref_samples, cur_samples)),
+                        ("psi", psi),
+                        ("kl_divergence", kl_divergence),
+                        ("js_divergence", js_divergence),
                     )
                 ]
             )

@@ -1313,3 +1313,518 @@ def test_spark_repository_quotes_hyphenated_source_and_labels_tables() -> None:
         "`prod-cat`.`ml-schema`.`inference-logs`",
         "`prod-cat`.`ml-schema`.`ext-labels`",
     ]
+
+
+class _StubExpr:
+    def __init__(self, evaluator) -> None:
+        self._evaluator = evaluator
+
+    def __call__(self, row: dict[str, object]) -> object:
+        return self._evaluator(row)
+
+    def __eq__(self, other: object) -> _StubExpr:  # type: ignore[override]
+        return _StubExpr(
+            lambda row: self(row) == (other(row) if isinstance(other, _StubExpr) else other)
+        )
+
+    def __ge__(self, other: object) -> _StubExpr:
+        return _StubExpr(
+            lambda row: self(row) >= (other(row) if isinstance(other, _StubExpr) else other)
+        )
+
+    def __le__(self, other: object) -> _StubExpr:
+        return _StubExpr(
+            lambda row: self(row) <= (other(row) if isinstance(other, _StubExpr) else other)
+        )
+
+
+class _StubFunctions:
+    @staticmethod
+    def col(name: str) -> _StubExpr:
+        return _StubExpr(lambda row: row.get(name))
+
+    @staticmethod
+    def lit(value: object) -> _StubExpr:
+        return _StubExpr(lambda row: value)
+
+    @staticmethod
+    def to_date(expr: _StubExpr) -> _StubExpr:
+        return _StubExpr(lambda row: str(expr(row)) if expr(row) is not None else None)
+
+
+class _StubSparkFrame:
+    def __init__(
+        self,
+        rows: list[dict[str, object]],
+        columns: list[str] | None = None,
+    ) -> None:
+        self.rows = [dict(row) for row in rows]
+        self.columns = list(columns or (rows[0].keys() if rows else ()))
+
+    def filter(self, expr: _StubExpr) -> _StubSparkFrame:
+        return _StubSparkFrame([row for row in self.rows if bool(expr(row))], columns=self.columns)
+
+    def select(self, *names: str) -> _StubSparkFrame:
+        selected = [{name: row.get(name) for name in names} for row in self.rows]
+        return _StubSparkFrame(selected, columns=list(names))
+
+    def withColumn(self, name: str, expr: _StubExpr) -> _StubSparkFrame:
+        updated = [{**row, name: expr(row)} for row in self.rows]
+        cols = self.columns if name in self.columns else [*self.columns, name]
+        return _StubSparkFrame(updated, columns=cols)
+
+    def take(self, n: int) -> list[dict[str, object]]:
+        return self.rows[:n]
+
+
+class _StubSparkSession:
+    def createDataFrame(self, rows: list[dict[str, object]], schema=None) -> _StubSparkFrame:
+        cols = list(schema.fieldNames()) if schema is not None else None
+        return _StubSparkFrame(rows, columns=cols)
+
+
+def test_load_persisted_daily_profile_loaders_filter_strictly_by_published_source_run_id(
+    monkeypatch,
+) -> None:
+    import model_landscape.services.spark_refresh as spark_refresh_module
+
+    monkeypatch.setattr(spark_refresh_module, "F", _StubFunctions)
+    table_names = TableNames("main", "control_plane")
+
+    def _rows_with_generations(base_row: dict[str, object]) -> _StubSparkFrame:
+        return _StubSparkFrame(
+            [
+                {**base_row, "source_run_id": "gen-published"},
+                {**base_row, "source_run_id": "gen-previous"},
+                {**base_row, "source_run_id": "gen-failed"},
+                {**base_row, "model_key": "other_model", "source_run_id": "gen-published"},
+                {**base_row, "profile_date": "2025-12-01", "source_run_id": "gen-published"},
+            ]
+        )
+
+    tables = {
+        table_names.daily_quality_profiles: _rows_with_generations(
+            {
+                "model_key": "fraud_v1",
+                "profile_date": "2026-01-10",
+                "row_count": 50,
+                "prediction_mean": 0.4,
+                "prediction_std": 0.1,
+                "null_rates": "{}",
+                "label_row_count": 50,
+                "computed_at": "2026-01-11T00:00:00+00:00",
+            }
+        ),
+        table_names.daily_class_quality_profiles: _rows_with_generations(
+            {
+                "model_key": "fraud_v1",
+                "profile_date": "2026-01-10",
+                "class_basis": "actual",
+                "class_value": "positive",
+                "row_count": 20,
+                "prediction_mean": 0.7,
+                "prediction_std": 0.1,
+                "null_rates": "{}",
+                "label_row_count": 20,
+                "computed_at": "2026-01-11T00:00:00+00:00",
+            }
+        ),
+        table_names.daily_feature_profiles: _rows_with_generations(
+            {
+                "model_key": "fraud_v1",
+                "profile_date": "2026-01-10",
+                "feature_name": "amount",
+                "feature_kind": "numeric",
+                "row_count": 50,
+                "non_null_count": 50,
+                "null_pct": 0.0,
+                "mean": 10.0,
+                "std": 1.0,
+                "min_value": 1.0,
+                "max_value": 20.0,
+                "distribution_json": '{"edges":[0,10,20],"counts":[25,25],"sample_values":[]}',
+                "computed_at": "2026-01-11T00:00:00+00:00",
+            }
+        ),
+        table_names.daily_class_feature_profiles: _rows_with_generations(
+            {
+                "model_key": "fraud_v1",
+                "profile_date": "2026-01-10",
+                "class_basis": "actual",
+                "class_value": "positive",
+                "feature_name": "amount",
+                "feature_kind": "numeric",
+                "row_count": 20,
+                "non_null_count": 20,
+                "null_pct": 0.0,
+                "mean": 15.0,
+                "std": 1.0,
+                "min_value": 10.0,
+                "max_value": 20.0,
+                "distribution_json": '{"edges":[0,10,20],"counts":[0,20],"sample_values":[]}',
+                "computed_at": "2026-01-11T00:00:00+00:00",
+            }
+        ),
+        table_names.daily_performance_profiles: _rows_with_generations(
+            {
+                "model_key": "fraud_v1",
+                "profile_date": "2026-01-10",
+                "feature_name": "amount",
+                "bin_label": "[0, 10)",
+                "metric_name": "f1",
+                "metric_value": 0.85,
+                "row_count": 25,
+                "volume_pct": 50.0,
+                "computed_at": "2026-01-11T00:00:00+00:00",
+            }
+        ),
+        table_names.daily_label_metrics: _rows_with_generations(
+            {
+                "model_key": "fraud_v1",
+                "profile_date": "2026-01-10",
+                "actual_positive_count": 20,
+                "actual_negative_count": 30,
+                "predicted_positive_count": 18,
+                "predicted_negative_count": 32,
+                "tp": 16,
+                "fp": 2,
+                "fn": 4,
+                "tn": 28,
+                "precision": 0.8889,
+                "recall": 0.8,
+                "f1": 0.8421,
+                "accuracy": 0.88,
+                "computed_at": "2026-01-11T00:00:00+00:00",
+            }
+        ),
+    }
+
+    repository = SparkRefreshRepository.__new__(SparkRefreshRepository)
+    repository._spark = _StubSparkSession()
+    repository._table_names = table_names
+    repository._read_table = lambda table_name: tables[table_name]
+    repository.get_latest_published_generation_id = lambda model_key: "gen-published"
+
+    loaders = (
+        (
+            repository._load_persisted_daily_quality_profile_df,
+            spark_refresh_module.QUALITY_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_class_quality_profile_df,
+            spark_refresh_module.CLASS_QUALITY_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_feature_profile_df,
+            spark_refresh_module.FEATURE_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_class_feature_profile_df,
+            spark_refresh_module.CLASS_FEATURE_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_performance_profile_df,
+            spark_refresh_module.PERFORMANCE_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_label_metric_df,
+            spark_refresh_module.DAILY_LABEL_METRIC_SCHEMA,
+        ),
+    )
+
+    for loader, expected_schema in loaders:
+        frame = loader("fraud_v1", "2026-01-01", "2026-01-15")
+        assert len(frame.rows) == 1
+        assert frame.rows[0]["model_key"] == "fraud_v1"
+        assert frame.rows[0]["profile_date"] == "2026-01-10"
+        assert frame.columns == list(expected_schema.fieldNames())
+        assert "source_run_id" not in frame.columns
+
+
+def test_load_persisted_daily_profile_loaders_return_empty_typed_df_without_published_generation(
+    monkeypatch,
+) -> None:
+    import model_landscape.services.spark_refresh as spark_refresh_module
+
+    monkeypatch.setattr(spark_refresh_module, "F", _StubFunctions)
+    table_names = TableNames("main", "control_plane")
+    repository = SparkRefreshRepository.__new__(SparkRefreshRepository)
+    repository._spark = _StubSparkSession()
+    repository._table_names = table_names
+    repository.get_latest_published_generation_id = lambda model_key: None
+
+    def _forbid_table_read(table_name: str):
+        raise AssertionError(f"Should not read {table_name} when no published generation exists")
+
+    repository._read_table = _forbid_table_read
+
+    loaders = (
+        (
+            repository._load_persisted_daily_quality_profile_df,
+            spark_refresh_module.QUALITY_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_class_quality_profile_df,
+            spark_refresh_module.CLASS_QUALITY_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_feature_profile_df,
+            spark_refresh_module.FEATURE_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_class_feature_profile_df,
+            spark_refresh_module.CLASS_FEATURE_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_performance_profile_df,
+            spark_refresh_module.PERFORMANCE_PROFILE_SCHEMA,
+        ),
+        (
+            repository._load_persisted_daily_label_metric_df,
+            spark_refresh_module.DAILY_LABEL_METRIC_SCHEMA,
+        ),
+    )
+
+    for loader, expected_schema in loaders:
+        frame = loader("fraud_v1", "2026-01-01", "2026-01-15")
+        assert frame.rows == []
+        assert frame.columns == list(expected_schema.fieldNames())
+
+
+def test_derive_refresh_result_skips_persisted_profile_merge_on_bootstrap(monkeypatch) -> None:
+    import model_landscape.services.spark_refresh as spark_refresh_module
+
+    monkeypatch.setattr(spark_refresh_module, "F", _StubFunctions)
+    table_names = TableNames("main", "control_plane")
+    repository = SparkRefreshRepository.__new__(SparkRefreshRepository)
+    repository._spark = _StubSparkSession()
+    repository._table_names = table_names
+
+    persisted_loads: list[str] = []
+    merge_calls: list[tuple[str, ...]] = []
+
+    repository._load_persisted_daily_quality_profile_df = lambda *args: (
+        persisted_loads.append("quality") or _StubSparkFrame([])
+    )
+    repository._load_persisted_daily_feature_profile_df = lambda *args: (
+        persisted_loads.append("feature") or _StubSparkFrame([])
+    )
+    repository._load_persisted_daily_performance_profile_df = lambda *args: (
+        persisted_loads.append("performance") or _StubSparkFrame([])
+    )
+    repository._merge_profile_df = lambda *, persisted_df, current_df, key_columns: (
+        merge_calls.append(key_columns) or current_df
+    )
+    repository._derive_quality_history_rows_from_df = lambda **kwargs: []
+    repository._derive_drift_rows_from_df = lambda **kwargs: []
+    repository._derive_performance_rows_from_df = lambda **kwargs: []
+
+    config = MonitorConfig(
+        model_key="fraud_v1",
+        display_name="Fraud V1",
+        source_table="main.demo.inference",
+        contract=InferenceContract(
+            timestamp_col="event_ts",
+            prediction_col="prediction",
+            label_col="label",
+            feature_columns=("amount",),
+        ),
+    )
+    metadata_list = [
+        {
+            "window_id": "fraud_v1|rolling|2026-01-01|2026-01-01|2026-01-02|2026-01-02",
+            "model_key": "fraud_v1",
+            "window_grain": "daily",
+            "window_start": "2026-01-02",
+            "window_end": "2026-01-02",
+            "baseline_start": "2026-01-01",
+            "baseline_end": "2026-01-01",
+            "baseline_kind": "rolling",
+        }
+    ]
+
+    repository.derive_refresh_result_from_daily_profile_rows(
+        config=config,
+        metadata_list=metadata_list,
+        current_daily_quality_profile_rows=[],
+        current_daily_class_quality_profile_rows=[],
+        current_daily_feature_profile_rows=[],
+        current_daily_class_feature_profile_rows=[],
+        current_daily_performance_profile_rows=[],
+        current_daily_label_metric_rows=[],
+        derivation_start="2026-01-01",
+        derivation_end="2026-01-02",
+        computed_at="2026-01-03T00:00:00+00:00",
+        include_drift_quality=True,
+        include_performance=True,
+        scope="bootstrap",
+    )
+
+    assert persisted_loads == []
+    assert merge_calls == []
+
+    repository.derive_refresh_result_from_daily_profile_rows(
+        config=config,
+        metadata_list=metadata_list,
+        current_daily_quality_profile_rows=[],
+        current_daily_class_quality_profile_rows=[],
+        current_daily_feature_profile_rows=[],
+        current_daily_class_feature_profile_rows=[],
+        current_daily_performance_profile_rows=[],
+        current_daily_label_metric_rows=[],
+        derivation_start="2026-01-01",
+        derivation_end="2026-01-02",
+        computed_at="2026-01-03T00:00:00+00:00",
+        include_drift_quality=True,
+        include_performance=True,
+        scope="drift_quality",
+    )
+
+    assert persisted_loads == ["quality", "feature", "performance"]
+    assert len(merge_calls) == 3
+
+    persisted_loads.clear()
+    merge_calls.clear()
+    repository.derive_refresh_result_from_daily_profile_rows(
+        config=config,
+        metadata_list=metadata_list,
+        current_daily_quality_profile_rows=[],
+        current_daily_class_quality_profile_rows=[],
+        current_daily_feature_profile_rows=[],
+        current_daily_class_feature_profile_rows=[],
+        current_daily_performance_profile_rows=[],
+        current_daily_label_metric_rows=[],
+        derivation_start="2026-01-01",
+        derivation_end="2026-01-02",
+        computed_at="2026-01-03T00:00:00+00:00",
+        include_drift_quality=False,
+        include_performance=True,
+        scope="performance_repair",
+    )
+
+    assert persisted_loads == ["quality", "performance"]
+    assert len(merge_calls) == 2
+
+
+def test_spark_append_refresh_result_incident_and_class_profile_deletes(monkeypatch) -> None:
+    import model_landscape.services.spark_refresh as spark_refresh_module
+
+    monkeypatch.setattr(spark_refresh_module, "F", _StubFunctions)
+    table_names = TableNames("main", "control_plane")
+
+    def _stub_repo(existing_keys: set[tuple[str, str, str, str]]):
+        deleted: list[tuple[str, str]] = []
+        repo = SparkRefreshRepository.__new__(SparkRefreshRepository)
+        repo._spark = _StubSparkSession()
+        repo._table_names = table_names
+        repo.get_latest_published_generation_id = lambda model_key: "gen-prev"
+        repo._copy_generation_state = lambda *args, **kwargs: None
+        repo.get_existing_window_keys = lambda model_key: set(existing_keys)
+        repo._delete_where = lambda table_name, predicate: deleted.append((table_name, predicate))
+        repo._append_df_to_table = lambda table_name, frame: None
+        repo._rewrite_quality_summary = lambda model_key, source_run_id=None: None
+        repo._sync_read_model = lambda: None
+        # Bypass timestamp/coalesce Spark helpers for pure-Python execution.
+        repo._typed_df_from_rows = lambda rows, **kwargs: _StubSparkFrame(rows)
+        return repo, deleted
+
+    # Cleared provisional false alarm at latest window deletes incident_history & incidents,
+    # and deletes class profiles by profile_date (no class_basis filter).
+    clear_keys = {("2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04")}
+    clear_repo, clear_deleted = _stub_repo(clear_keys)
+    clear_repo.append_refresh_result(
+        "fraud_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            incident_history_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-2026-01-04",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-03",
+                    "window_end": "2026-01-04",
+                    "baseline_start": "2026-01-01",
+                    "baseline_end": "2026-01-02",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-04T21:00:00+00:00",
+                }
+            ],
+            daily_quality_profile_rows=[
+                {
+                    "model_key": "fraud_v1",
+                    "profile_date": "2026-01-04",
+                    "row_count": 50,
+                    "prediction_mean": 0.5,
+                    "prediction_std": 0.1,
+                    "null_rates": "{}",
+                    "label_row_count": 50,
+                    "computed_at": "2026-01-04T21:00:00+00:00",
+                }
+            ],
+            daily_feature_profile_rows=[
+                {
+                    "model_key": "fraud_v1",
+                    "profile_date": "2026-01-04",
+                    "feature_name": "amount",
+                    "feature_kind": "numeric",
+                    "row_count": 50,
+                    "non_null_count": 50,
+                    "null_pct": 0.0,
+                    "mean": 10.0,
+                    "std": 1.0,
+                    "min_value": 1.0,
+                    "max_value": 20.0,
+                    "distribution_json": "{}",
+                    "computed_at": "2026-01-04T21:00:00+00:00",
+                }
+            ],
+        ),
+        source_run_id="gen-new",
+    )
+
+    assert any(
+        table == table_names.incident_history and "'w-2026-01-04'" in pred
+        for table, pred in clear_deleted
+    )
+    assert any(table == table_names.incidents for table, _ in clear_deleted)
+    class_quality_preds = [
+        pred for table, pred in clear_deleted if table == table_names.daily_class_quality_profiles
+    ]
+    class_feature_preds = [
+        pred for table, pred in clear_deleted if table == table_names.daily_class_feature_profiles
+    ]
+    assert class_quality_preds and all("class_basis" not in pred for pred in class_quality_preds)
+    assert class_feature_preds and all("class_basis" not in pred for pred in class_feature_preds)
+
+    # Interior-gap heal (window_end < persisted latest) must NOT delete incidents.
+    gap_repo, gap_deleted = _stub_repo({("2026-01-07", "2026-01-08", "2026-01-09", "2026-01-10")})
+    gap_repo.append_refresh_result(
+        "fraud_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            incident_history_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-2026-01-06",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-05",
+                    "window_end": "2026-01-06",
+                    "baseline_start": "2026-01-03",
+                    "baseline_end": "2026-01-04",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-15T12:00:00+00:00",
+                }
+            ],
+        ),
+        source_run_id="gen-gap",
+    )
+
+    assert not any(table == table_names.incidents for table, _ in gap_deleted)

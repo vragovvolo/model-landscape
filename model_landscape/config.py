@@ -119,6 +119,9 @@ class Settings:
     refresh_stale_run_minutes: int = field(
         default_factory=lambda: _env_int("REFRESH_STALE_RUN_MINUTES", 75, min_value=1)
     )
+    refresh_window_settle_hours: int = field(
+        default_factory=lambda: _env_int("REFRESH_WINDOW_SETTLE_HOURS", 24, min_value=0)
+    )
     max_bootstraps_per_run: int = field(
         default_factory=lambda: _env_int("MAX_BOOTSTRAPS_PER_RUN", 5, min_value=1)
     )
