@@ -999,3 +999,127 @@ class TestConcurrencyAndSchedulingGuards:
         assert batch.selected_models == 0
         assert batch.missing_requested_model_key is True
         assert batch.has_failures is True
+
+
+class TestRefreshStageTimingTelemetry:
+    def test_completed_run_measures_stage_timings_and_total_duration(self, monkeypatch) -> None:
+        clock_ticks = iter([10.0, 11.2, 14.7, 16.2, 17.0])
+        monkeypatch.setattr(refresh_runner_module, "_monotonic", lambda: next(clock_ticks))
+        config = _labeled_bootstrap_config("timed_model")
+        repo = _RecordingDailyFactRepository(config, _four_day_classification_frame())
+
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.succeeded_models == 1
+        assert len(repo.completed_runs) == 1
+        recorded = repo.completed_runs[0]
+        assert recorded["status"] == "completed"
+        assert recorded["source_metadata_ms"] == 1200
+        assert recorded["daily_profiles_ms"] == 3500
+        assert recorded["derivation_ms"] == 1500
+        assert recorded["persistence_ms"] == 800
+        assert recorded["total_duration_ms"] == 7000
+
+    def test_failed_and_skipped_runs_record_partial_stage_and_total_timings(
+        self, monkeypatch
+    ) -> None:
+        skip_ticks = iter([5.0, 5.45])
+        monkeypatch.setattr(refresh_runner_module, "_monotonic", lambda: next(skip_ticks))
+        config = _labeled_bootstrap_config("empty_timed_model")
+        empty_frame = pd.DataFrame(columns=["event_ts", "prediction", "label", "amount"])
+        skip_repo = _RecordingDailyFactRepository(config, empty_frame)
+
+        skip_batch = run_refresh_cycle(skip_repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert skip_batch.skipped_models == 1
+        skip_recorded = skip_repo.completed_runs[0]
+        assert skip_recorded["status"] == "skipped"
+        assert skip_recorded["source_metadata_ms"] == 450
+        assert skip_recorded["daily_profiles_ms"] is None
+        assert skip_recorded["derivation_ms"] is None
+        assert skip_recorded["persistence_ms"] is None
+        assert skip_recorded["total_duration_ms"] == 450
+
+        fail_ticks = iter([20.0, 20.5, 22.0])
+        monkeypatch.setattr(refresh_runner_module, "_monotonic", lambda: next(fail_ticks))
+
+        class _FailingProfilesRepo(_RecordingDailyFactRepository):
+            def load_monitor_frame(self, *args, **kwargs) -> pd.DataFrame:
+                del args, kwargs
+                raise RuntimeError("profile query failed")
+
+            def get_source_date_range(self, cfg: MonitorConfig) -> tuple[str | None, str | None]:
+                del cfg
+                return "2026-01-01", "2026-01-04"
+
+            def get_source_profile(
+                self,
+                cfg: MonitorConfig,
+                *,
+                start_date: str | None = None,
+                end_date: str | None = None,
+            ) -> dict[str, object]:
+                del cfg
+                return {
+                    "total_rows": 400,
+                    "min_date": start_date or "2026-01-01",
+                    "max_date": end_date or "2026-01-04",
+                    "prediction_mean": 0.5,
+                    "prediction_std": 0.1,
+                    "daily_volume": {"2026-01-04": 100},
+                    "null_rates": {"amount": 0.0},
+                    "label_row_count": 400,
+                }
+
+        fail_repo = _FailingProfilesRepo(config, _four_day_classification_frame())
+        fail_batch = run_refresh_cycle(fail_repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert fail_batch.failed_models == 1
+        fail_recorded = fail_repo.completed_runs[0]
+        assert fail_recorded["status"] == "failed"
+        assert fail_recorded["source_metadata_ms"] == 500
+        assert fail_recorded["daily_profiles_ms"] == 1500
+        assert fail_recorded["derivation_ms"] is None
+        assert fail_recorded["persistence_ms"] is None
+        assert fail_recorded["total_duration_ms"] == 2000
+
+    def test_minimal_complete_refresh_run_signature_remains_compatible(self) -> None:
+        config = _labeled_bootstrap_config("legacy_double_model")
+
+        class _StrictLegacySignatureRepo(_RecordingDailyFactRepository):
+            def complete_refresh_run(
+                self,
+                run_id: str,
+                *,
+                status: str,
+                window_count: int = 0,
+                drift_row_count: int = 0,
+                quality_row_count: int = 0,
+                performance_row_count: int = 0,
+                incident_row_count: int = 0,
+                error_message: str = "",
+                generation_id: str | None = None,
+                publish: bool = False,
+            ) -> None:
+                self.completed_runs.append(
+                    {
+                        "run_id": run_id,
+                        "status": status,
+                        "window_count": window_count,
+                        "drift_row_count": drift_row_count,
+                        "quality_row_count": quality_row_count,
+                        "performance_row_count": performance_row_count,
+                        "incident_row_count": incident_row_count,
+                        "error_message": error_message,
+                        "generation_id": generation_id,
+                        "publish": publish,
+                    }
+                )
+
+        repo = _StrictLegacySignatureRepo(config, _four_day_classification_frame())
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.succeeded_models == 1
+        assert len(repo.completed_runs) == 1
+        assert repo.completed_runs[0]["status"] == "completed"
+        assert repo.completed_runs[0]["publish"] is True

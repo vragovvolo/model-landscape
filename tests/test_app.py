@@ -4298,3 +4298,47 @@ def test_app_module_defers_default_app_creation_until_accessed(monkeypatch) -> N
 
     with pytest.raises(AttributeError):
         _ = app_module.does_not_exist
+
+
+def test_render_refresh_diagnostics_handles_incomplete_telemetry_state() -> None:
+    from model_landscape.services.refresh_diagnostics import build_refresh_diagnostics
+
+    timestamp_only_runs = [
+        {
+            "run_id": f"run-{index}",
+            "scope": "drift_quality",
+            "status": "completed",
+            "started_at": f"2026-01-2{index}T10:00:00+00:00",
+            "completed_at": f"2026-01-2{index}T10:01:00+00:00",
+        }
+        for index in (4, 3, 2, 1)
+    ]
+    diagnostics = build_refresh_diagnostics(timestamp_only_runs)
+
+    rendered = str(callbacks_module._render_refresh_diagnostics(diagnostics))
+
+    assert "per-stage timing telemetry" in rendered
+    assert "Incomplete Telemetry" in rendered
+    assert "1.0 min" in rendered
+    assert "100.0%" in rendered
+    assert "Recent failures limit timing guidance" not in rendered
+
+    untimed_runs = [
+        {"run_id": f"run-{index}", "scope": "drift_quality", "status": "completed"}
+        for index in range(4)
+    ]
+    untimed_diagnostics = build_refresh_diagnostics(untimed_runs)
+    config = SimpleNamespace(
+        display_name="Fraud Model Demo",
+        drift_cadence_preset="6h",
+        performance_cadence_preset="disabled",
+    )
+    guidance = str(
+        callbacks_module._compute_guidance_block(
+            config=config,
+            diagnostics=untimed_diagnostics,
+            shared_schedule={"current_label": "Every 6 Hours", "current_interval_hours": 6},
+        )
+    )
+    assert "No compute footprint data yet" in guidance
+    assert "indicate No compute footprint data yet" not in guidance

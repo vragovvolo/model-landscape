@@ -34,6 +34,11 @@ def refresh_run_migration_columns() -> dict[str, str]:
         "range_end": "DATE",
         "rows_scanned": "BIGINT",
         "label_rows_scanned": "BIGINT",
+        "source_metadata_ms": "BIGINT",
+        "daily_profiles_ms": "BIGINT",
+        "derivation_ms": "BIGINT",
+        "persistence_ms": "BIGINT",
+        "total_duration_ms": "BIGINT",
         "generation_id": "STRING",
         "published_at": "TIMESTAMP",
     }
@@ -516,6 +521,11 @@ def ddl(table_names: TableNames) -> dict[str, str]:
                 incident_row_count BIGINT,
                 rows_scanned BIGINT,
                 label_rows_scanned BIGINT,
+                source_metadata_ms BIGINT,
+                daily_profiles_ms BIGINT,
+                derivation_ms BIGINT,
+                persistence_ms BIGINT,
+                total_duration_ms BIGINT,
                 error_message STRING,
                 generation_id STRING,
                 published_at TIMESTAMP

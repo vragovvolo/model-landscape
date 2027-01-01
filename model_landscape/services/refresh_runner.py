@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
@@ -31,6 +32,13 @@ logger = logging.getLogger(__name__)
 
 MAX_FAILURE_BACKOFF_MINUTES = 1440
 _ALL_MONITOR_SCOPES: tuple[str, ...] = ("bootstrap", "drift_quality", "performance_repair")
+_TIMING_KWARG_NAMES: tuple[str, ...] = (
+    "source_metadata_ms",
+    "daily_profiles_ms",
+    "derivation_ms",
+    "persistence_ms",
+    "total_duration_ms",
+)
 
 
 @dataclass(frozen=True)
@@ -136,6 +144,10 @@ class TargetSelectionResult:
 
 def _utc_now() -> pd.Timestamp:
     return pd.Timestamp.now(tz=UTC)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
 
 
 def _coerce_timestamp(value: object) -> pd.Timestamp | None:
@@ -1011,6 +1023,37 @@ def _get_latest_refresh_run(
     return None
 
 
+def _elapsed_ms(started_monotonic: float, ended_monotonic: float | None = None) -> int:
+    end = _monotonic() if ended_monotonic is None else ended_monotonic
+    return max(0, int(round((end - started_monotonic) * 1000.0)))
+
+
+def _complete_refresh_run(
+    repository: ControlPlaneRepository,
+    run_id: str,
+    **kwargs: object,
+) -> None:
+    complete_fn = repository.complete_refresh_run
+    try:
+        signature = inspect.signature(complete_fn)
+    except (TypeError, ValueError):
+        filtered_kwargs = dict(kwargs)
+    else:
+        parameters = signature.parameters
+        accepts_var_kwargs = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+        )
+        if accepts_var_kwargs:
+            filtered_kwargs = dict(kwargs)
+        else:
+            filtered_kwargs = {
+                key: value
+                for key, value in kwargs.items()
+                if key not in _TIMING_KWARG_NAMES or key in parameters
+            }
+    complete_fn(run_id, **filtered_kwargs)
+
+
 def _start_refresh_run(repository: ControlPlaneRepository, **kwargs) -> str:
     try:
         return repository.start_refresh_run(**kwargs)
@@ -1451,6 +1494,43 @@ def _execute_target(
     running_state = _schedule_state_running(state, started_at=started_at)
     _upsert_runtime_state(repository, running_state)
 
+    target_started_monotonic = _monotonic()
+    stage_timings_ms: dict[str, int | None] = {
+        "source_metadata_ms": None,
+        "daily_profiles_ms": None,
+        "derivation_ms": None,
+        "persistence_ms": None,
+    }
+    active_stage: str | None = "source_metadata_ms"
+    active_stage_started: float | None = target_started_monotonic
+
+    def _end_stage(now_monotonic: float | None = None) -> float:
+        nonlocal active_stage, active_stage_started
+        now_value = _monotonic() if now_monotonic is None else now_monotonic
+        if active_stage is not None and active_stage_started is not None:
+            elapsed = _elapsed_ms(active_stage_started, now_value)
+            previous = stage_timings_ms[active_stage]
+            stage_timings_ms[active_stage] = elapsed if previous is None else previous + elapsed
+        active_stage = None
+        active_stage_started = None
+        return now_value
+
+    def _begin_stage(stage_name: str) -> None:
+        nonlocal active_stage, active_stage_started
+        now_value = _end_stage()
+        active_stage = stage_name
+        active_stage_started = now_value
+
+    def _timing_kwargs() -> dict[str, int | None]:
+        now_value = _end_stage()
+        return {
+            "source_metadata_ms": stage_timings_ms["source_metadata_ms"],
+            "daily_profiles_ms": stage_timings_ms["daily_profiles_ms"],
+            "derivation_ms": stage_timings_ms["derivation_ms"],
+            "persistence_ms": stage_timings_ms["persistence_ms"],
+            "total_duration_ms": _elapsed_ms(target_started_monotonic, now_value),
+        }
+
     published = False
     try:
         now = _utc_now()
@@ -1462,10 +1542,12 @@ def _execute_target(
                 data_min_date=data_min_date,
                 data_max_date=data_max_date,
             )
-            repository.complete_refresh_run(
+            _complete_refresh_run(
+                repository,
                 run_id,
                 status="skipped",
                 error_message="No source rows available for this monitor.",
+                **_timing_kwargs(),
             )
             _upsert_runtime_state(
                 repository,
@@ -1499,10 +1581,12 @@ def _execute_target(
                 data_min_date=data_min_date,
                 data_max_date=data_max_date,
             )
-            repository.complete_refresh_run(
+            _complete_refresh_run(
+                repository,
                 run_id,
                 status="skipped",
                 error_message="No new comparison windows are due for this monitor.",
+                **_timing_kwargs(),
             )
             _upsert_runtime_state(
                 repository,
@@ -1615,10 +1699,12 @@ def _execute_target(
                 and has_daily_label_rows
                 and not needs_daily_label_backfill
             ):
-                repository.complete_refresh_run(
+                _complete_refresh_run(
+                    repository,
                     run_id,
                     status="skipped",
                     error_message="Label watermark has not advanced since the previous performance refresh.",
+                    **_timing_kwargs(),
                 )
                 _upsert_runtime_state(
                     repository,
@@ -1641,8 +1727,12 @@ def _execute_target(
                 )
 
         if not bounded_max_date or int(profile.get("total_rows", 0) or 0) <= 0:
-            repository.complete_refresh_run(
-                run_id, status="skipped", error_message="No rows found inside the refresh range."
+            _complete_refresh_run(
+                repository,
+                run_id,
+                status="skipped",
+                error_message="No rows found inside the refresh range.",
+                **_timing_kwargs(),
             )
             _upsert_runtime_state(
                 repository,
@@ -1701,10 +1791,12 @@ def _execute_target(
                     if str(metadata["window_end"]) >= cutoff_date
                 ]
         if not metadata_list:
-            repository.complete_refresh_run(
+            _complete_refresh_run(
+                repository,
                 run_id,
                 status="skipped",
                 error_message="No new comparison windows are due for this monitor.",
+                **_timing_kwargs(),
             )
             _upsert_runtime_state(
                 repository,
@@ -1741,6 +1833,7 @@ def _execute_target(
             and target.scope != "bootstrap"
             else {}
         )
+        _begin_stage("daily_profiles_ms")
         (
             daily_quality_profile_rows,
             daily_class_quality_profile_rows,
@@ -1759,6 +1852,7 @@ def _execute_target(
             include_performance=include_performance,
             existing_bin_specs=existing_bin_specs,
         )
+        _begin_stage("derivation_ms")
         derivation_start = min(
             [str(metadata["baseline_start"]) for metadata in metadata_list],
             default=range_start or bounded_min_date or data_min_date or bounded_max_date or "",
@@ -1964,8 +2058,12 @@ def _execute_target(
                 result.daily_class_feature_profile_rows,
             )
         ):
-            repository.complete_refresh_run(
-                run_id, status="skipped", error_message="No comparable windows available."
+            _complete_refresh_run(
+                repository,
+                run_id,
+                status="skipped",
+                error_message="No comparable windows available.",
+                **_timing_kwargs(),
             )
             _upsert_runtime_state(
                 repository,
@@ -1987,6 +2085,7 @@ def _execute_target(
                 run_id=run_id,
             )
 
+        _begin_stage("persistence_ms")
         generation_id = run_id
         if target.scope == "bootstrap":
             repository.replace_all_refresh_results(
@@ -1995,7 +2094,8 @@ def _execute_target(
         else:
             repository.append_refresh_result(config.model_key, result, source_run_id=generation_id)
 
-        repository.complete_refresh_run(
+        _complete_refresh_run(
+            repository,
             run_id,
             status="completed",
             window_count=len(result.window_rows),
@@ -2005,6 +2105,7 @@ def _execute_target(
             incident_row_count=len(result.incident_rows),
             generation_id=generation_id,
             publish=True,
+            **_timing_kwargs(),
         )
         published = True
     except Exception as error:
@@ -2014,7 +2115,13 @@ def _execute_target(
         error_text = str(error)
         if run_id:
             try:
-                repository.complete_refresh_run(run_id, status="failed", error_message=error_text)
+                _complete_refresh_run(
+                    repository,
+                    run_id,
+                    status="failed",
+                    error_message=error_text,
+                    **_timing_kwargs(),
+                )
             except Exception as bookkeeping_error:
                 logger.warning(
                     "Failed to record failed refresh run %s for %s: %s",

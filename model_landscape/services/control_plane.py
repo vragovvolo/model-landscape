@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Callable
 from datetime import UTC
 from typing import Any
@@ -56,6 +57,13 @@ from model_landscape.services.warehouse import WarehouseConnection, get_warehous
 logger = logging.getLogger(__name__)
 
 _MAX_DAILY_HISTORY_DAYS = 400
+_REFRESH_RUN_TIMING_COLUMNS: tuple[str, ...] = (
+    "source_metadata_ms",
+    "daily_profiles_ms",
+    "derivation_ms",
+    "persistence_ms",
+    "total_duration_ms",
+)
 
 
 class PermanentDeleteUnsupportedError(RuntimeError):
@@ -84,6 +92,31 @@ def _as_float(value: Any) -> float | None:
     if pd.isna(numeric):
         return None
     return float(numeric)
+
+
+def _as_optional_non_negative_int(value: int | None) -> int | None:
+    if value is None:
+        return None
+    return max(0, int(value))
+
+
+def _as_optional_int(value: Any) -> int | None:
+    if value is None or value is pd.NA or value is pd.NaT or pd.api.types.is_bool(value):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    numeric = _as_float(value)
+    if numeric is None or not math.isfinite(numeric):
+        return None
+    return int(round(numeric))
+
+
+def _normalize_refresh_run_row(row: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(row)
+    for column in _REFRESH_RUN_TIMING_COLUMNS:
+        if column in normalized:
+            normalized[column] = _as_optional_int(normalized[column])
+    return normalized
 
 
 def _sql_binary_indicator(expression: str) -> str:
@@ -2594,6 +2627,7 @@ class ControlPlaneRepository:
                 range_start, range_end,
                 drift_row_count, quality_row_count, performance_row_count, incident_row_count,
                 rows_scanned, label_rows_scanned,
+                source_metadata_ms, daily_profiles_ms, derivation_ms, persistence_ms, total_duration_ms,
                 error_message, generation_id, published_at
             ) VALUES (
                 %s, %s, %s, %s, %s, %s,
@@ -2602,6 +2636,7 @@ class ControlPlaneRepository:
                 CAST(%s AS DATE), CAST(%s AS DATE),
                 %s, %s, %s, %s,
                 %s, %s,
+                CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT),
                 %s, %s, CAST(NULL AS TIMESTAMP)
             )
             """,
@@ -2644,6 +2679,11 @@ class ControlPlaneRepository:
         error_message: str = "",
         generation_id: str | None = None,
         publish: bool = False,
+        source_metadata_ms: int | None = None,
+        daily_profiles_ms: int | None = None,
+        derivation_ms: int | None = None,
+        persistence_ms: int | None = None,
+        total_duration_ms: int | None = None,
     ) -> None:
         completed_at = pd.Timestamp.now(tz=UTC).isoformat()
         published_at = completed_at if publish and status == "completed" else None
@@ -2658,6 +2698,11 @@ class ControlPlaneRepository:
                 quality_row_count = %s,
                 performance_row_count = %s,
                 incident_row_count = %s,
+                source_metadata_ms = CAST(%s AS BIGINT),
+                daily_profiles_ms = CAST(%s AS BIGINT),
+                derivation_ms = CAST(%s AS BIGINT),
+                persistence_ms = CAST(%s AS BIGINT),
+                total_duration_ms = CAST(%s AS BIGINT),
                 error_message = %s,
                 generation_id = %s,
                 published_at = CAST(%s AS TIMESTAMP)
@@ -2672,6 +2717,11 @@ class ControlPlaneRepository:
                 quality_row_count,
                 performance_row_count,
                 incident_row_count,
+                _as_optional_non_negative_int(source_metadata_ms),
+                _as_optional_non_negative_int(daily_profiles_ms),
+                _as_optional_non_negative_int(derivation_ms),
+                _as_optional_non_negative_int(persistence_ms),
+                _as_optional_non_negative_int(total_duration_ms),
                 error_message,
                 generation_id or "",
                 published_at,
@@ -2735,7 +2785,7 @@ class ControlPlaneRepository:
         )
         if frame.empty:
             return []
-        return [row.to_dict() for _, row in frame.iterrows()]
+        return [_normalize_refresh_run_row(row.to_dict()) for _, row in frame.iterrows()]
 
     def get_incident_history(
         self, model_key: str, *, before_window_end: str | None = None
@@ -2873,7 +2923,7 @@ class ControlPlaneRepository:
         )
         if frame.empty:
             return None
-        return frame.iloc[0].to_dict()
+        return _normalize_refresh_run_row(frame.iloc[0].to_dict())
 
     def has_running_refresh_run(self, model_key: str) -> bool:
         return self.get_latest_refresh_run(model_key, scope=None, statuses=("running",)) is not None
@@ -2892,7 +2942,7 @@ class ControlPlaneRepository:
         )
         if frame.empty:
             return []
-        return [row.to_dict() for _, row in frame.iterrows()]
+        return [_normalize_refresh_run_row(row.to_dict()) for _, row in frame.iterrows()]
 
     def get_daily_quality_profile_rows(
         self,
