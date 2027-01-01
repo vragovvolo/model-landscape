@@ -268,3 +268,45 @@ def test_all_lookups_failing_falls_back_to_last_top_step_output(monkeypatch, cap
 def test_search_all_runs_rejects_tags_that_break_the_filter(tags):
     with pytest.raises(ValueError, match="cannot contain quotes"):
         summary._search_all_runs("0", tags=tags)
+
+
+def test_summary_log_does_not_set_tag_on_artifact_write_failure(experiment_id, monkeypatch):
+    mlflow.set_experiment(experiment_id=experiment_id)
+
+    def _fail(*args, **kwargs):
+        raise OSError("write error")
+
+    monkeypatch.setattr(mlflow, "log_artifact", _fail)
+
+    with mlflow.start_run() as run:
+        with pytest.raises(OSError, match="write error"):
+            summary.log(task="classification", primary_metric="auc", score=0.9)
+
+    stored = mlflow.tracking.MlflowClient().get_run(run.info.run_id)
+    assert "lens.has_summary" not in stored.data.tags
+
+
+def test_summary_build_skips_untagged_runs_and_cleans_up_temp_dirs(experiment_id, monkeypatch):
+    mlflow.set_experiment(experiment_id=experiment_id)
+    for i in range(4):
+        with mlflow.start_run(run_name=f"plain_{i}"):
+            mlflow.log_metric("acc", 0.7 + i * 0.01)
+    with mlflow.start_run(run_name="with_summary"):
+        summary.log(task="classification", primary_metric="auc", score=0.92)
+
+    downloaded: list[tuple[str, str, str | None]] = []
+    real_download = mlflow.tracking.MlflowClient.download_artifacts
+
+    def _spy_download(self, run_id, path, dst_path=None):
+        downloaded.append((run_id, path, dst_path))
+        return real_download(self, run_id, path, dst_path=dst_path)
+
+    monkeypatch.setattr(mlflow.tracking.MlflowClient, "download_artifacts", _spy_download)
+
+    index = summary.build([experiment_id])
+    assert len(index) == 5
+    # Only the single run tagged with lens.has_summary=true triggers an artifact download.
+    assert len(downloaded) == 1
+    dst_path = downloaded[0][2]
+    assert dst_path is not None
+    assert not Path(dst_path).exists()

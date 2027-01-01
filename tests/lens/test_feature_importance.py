@@ -5,16 +5,18 @@ from pathlib import Path
 
 import mlflow
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
 import pytest
+from scipy import sparse
 from sklearn.datasets import make_classification
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 
-pytest.importorskip("shap")
+shap = pytest.importorskip("shap")
 
 from model_landscape.lens import feature_importance  # noqa: E402
-from model_landscape.lens.feature_importance import _is_tree_model  # noqa: E402
+from model_landscape.lens.feature_importance import _is_tree_model, _subsample  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -105,3 +107,50 @@ def test_shap_importance_logs_artifacts(experiment_id, data, fitted_rf):
     assert payload["top_n"] == 4
     assert len(payload["data"]) == 4
     client.download_artifacts(run.info.run_id, "lens/panels/feature_importance.html")
+
+
+def test_subsample_is_random_and_reproducible_for_ordered_data():
+    df = pd.DataFrame({"idx": np.arange(200), "val": np.arange(200, dtype=float)})
+    s1 = _subsample(df, 20, random_state=42)
+    s2 = _subsample(df, 20, random_state=42)
+    s3 = _subsample(df, 20, random_state=7)
+
+    assert len(s1) == 20
+    assert s1["idx"].tolist() == s2["idx"].tolist()
+    assert s1["idx"].tolist() != list(range(20))  # not biased head()
+    assert s1["idx"].max() > 100
+    assert s1["idx"].tolist() != s3["idx"].tolist()
+
+    arr = np.arange(200).reshape(100, 2)
+    a1 = _subsample(arr, 15, random_state=0)
+    a2 = _subsample(arr, 15, random_state=0)
+    assert a1.shape == (15, 2)
+    assert np.array_equal(a1, a2)
+    assert not np.array_equal(a1, arr[:15])
+
+    sp = sparse.csr_matrix(arr)
+    sp_sub = _subsample(sp, 15, random_state=0)
+    assert sparse.issparse(sp_sub)
+    assert sp_sub.shape == (15, 2)
+    assert np.array_equal(sp_sub.toarray(), a1)
+
+
+def test_from_shap_values_supports_shap_explanation_objects():
+    values_2d = np.array([[1.0, -3.0, 2.0], [1.0, -1.0, 4.0]])
+    expl = shap.Explanation(values=values_2d, feature_names=["a", "b", "c"])
+
+    # Single-argument form pulls feature_names from Explanation
+    fig_single = feature_importance.shap_importance.from_shap_values(expl)
+    assert list(fig_single.data[0].y) == ["c", "b", "a"]
+    assert list(fig_single.data[0].x) == pytest.approx([3.0, 2.0, 1.0])
+
+    # Explicit None feature_names pulls from Explanation
+    fig_none = feature_importance.shap_importance.from_shap_values(None, expl, top_n=2)
+    assert list(fig_none.data[0].y) == ["c", "b"]
+
+    # 3-D multiclass Explanation with explicit feature names override
+    values_3d = np.ones((5, 3, 2))
+    values_3d[:, 1, :] = 5.0
+    expl_3d = shap.Explanation(values=values_3d, feature_names=["x", "y", "z"])
+    fig_3d = feature_importance.shap_importance.from_shap_values(["f0", "f1", "f2"], expl_3d)
+    assert list(fig_3d.data[0].y)[0] == "f1"

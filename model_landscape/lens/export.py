@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import math
+from typing import Any
+
+import numpy as np
 import pandas as pd
 
+from model_landscape.lens._artifacts import dumps_strict_json
 from model_landscape.lens._config import is_on_databricks
-from model_landscape.lens.summary import build, load
+from model_landscape.lens.summary import _JSON_COLUMNS, build, load
+from model_landscape.services.sql_utils import quote_table
+
+__all__ = ["to_delta"]
 
 
 def to_delta(
@@ -25,6 +33,9 @@ def to_delta(
     Returns:
         Number of rows written.
     """
+    # Validate early so unsafe table identifiers fail fast everywhere.
+    quote_table(table_name)
+
     if not is_on_databricks():
         raise RuntimeError(
             "to_delta() requires a Databricks runtime with Spark. "
@@ -44,14 +55,38 @@ def to_delta(
     return _write_delta(index, table_name)
 
 
+def _serialize_json_cell(value: Any) -> str | None:
+    if isinstance(value, (dict, list, tuple, np.ndarray)):
+        return dumps_strict_json(value, indent=None)
+    if value is None or value is pd.NA:
+        return None
+    if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+        return None
+    if isinstance(value, str):
+        return value
+    return dumps_strict_json(value, indent=None)
+
+
+def _prepare_for_spark(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of ``df`` with nested ``_JSON_COLUMNS`` serialized as JSON strings."""
+    prepared = df.copy()
+    for col in _JSON_COLUMNS:
+        if col in prepared.columns:
+            prepared[col] = prepared[col].map(_serialize_json_cell)
+    return prepared
+
+
 def _write_delta(df: pd.DataFrame, table_name: str) -> int:
     """Write a pandas DataFrame to a Delta table via Spark."""
+    quoted_table = quote_table(table_name)
+
     from pyspark.sql import SparkSession
 
     spark = SparkSession.getActiveSession()
     if spark is None:
         raise RuntimeError("No active Spark session.")
 
-    sdf = spark.createDataFrame(df)
-    sdf.write.mode("overwrite").option("mergeSchema", "true").saveAsTable(table_name)
-    return len(df)
+    prepared = _prepare_for_spark(df)
+    sdf = spark.createDataFrame(prepared)
+    sdf.write.mode("overwrite").option("mergeSchema", "true").saveAsTable(quoted_table)
+    return len(prepared)

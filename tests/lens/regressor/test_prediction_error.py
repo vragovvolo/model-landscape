@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import mlflow
+import numpy as np
 import plotly.graph_objects as go
 
 from model_landscape.lens.regressor import prediction_error
@@ -36,3 +37,12 @@ def test_prediction_error_logs_artifacts(experiment_id, reg_data):
     assert "points" in payload["data"]
     assert "r2" in payload["data"]
     client.download_artifacts(run.info.run_id, "lens/panels/prediction_error.html")
+
+
+def test_prediction_error_handles_n_by_1_and_constant_target():
+    y_true = np.array([[5.0], [5.0], [5.0], [5.0]])
+    y_pred = np.array([4.8, 5.1, 5.0, 5.2])
+    fig, data = prediction_error.from_predictions.__wrapped_impl__(y_true, y_pred)
+    assert isinstance(fig, go.Figure)
+    assert data["slope"] == 0.0
+    assert len(data["points"]) == 4

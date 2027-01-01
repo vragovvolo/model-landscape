@@ -14,6 +14,8 @@ import mlflow
 from model_landscape._version import __version__
 from model_landscape.lens._config import get_cluster_id, is_on_databricks
 
+__all__ = ["log_cost_context"]
+
 
 def log_cost_context() -> dict[str, str]:
     """Tag the active run with compute context.

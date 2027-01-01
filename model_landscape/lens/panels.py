@@ -37,6 +37,10 @@ PANEL_TYPES = frozenset(
     }
 )
 
+_RESERVED_PAYLOAD_KEYS = frozenset({"lens_version", "schema_version", "type", "data"})
+
+__all__ = ["PANEL_TYPES", "log_panel"]
+
 
 def log_panel(
     panel_type: str,
@@ -45,8 +49,9 @@ def log_panel(
     top_n: int | None = None,
     labels: list[str] | None = None,
     extra: dict[str, Any] | None = None,
+    run_id: str | None = None,
 ) -> dict:
-    """Log a structured panel artifact to the active MLflow run.
+    """Log a structured panel artifact to an MLflow run.
 
     Args:
         panel_type: One of the supported panel types.
@@ -54,6 +59,7 @@ def log_panel(
         top_n: For feature_importance, limit to top N features.
         labels: For confusion_matrix, the class labels.
         extra: Arbitrary extra metadata to include.
+        run_id: Optional target MLflow run ID. Defaults to the active run.
 
     Returns:
         The panel payload that was logged.
@@ -80,11 +86,19 @@ def log_panel(
     if labels is not None:
         payload["labels"] = labels
     if extra:
+        reserved_overlap = sorted(_RESERVED_PAYLOAD_KEYS.intersection(extra))
+        if reserved_overlap:
+            raise ValueError(f"extra cannot overwrite reserved panel keys: {reserved_overlap}")
         payload.update(extra)
 
-    mlflow.set_tag("lens.version", __version__)
-    mlflow.set_tag(f"lens.panel.{panel_type}", "true")
-
     filename = f"{panel_type}.json"
-    log_json_artifact(payload, artifact_path="lens/panels", filename=filename)
+    log_json_artifact(payload, artifact_path="lens/panels", filename=filename, run_id=run_id)
+
+    if run_id is not None:
+        client = mlflow.tracking.MlflowClient()
+        client.set_tag(run_id, "lens.version", __version__)
+        client.set_tag(run_id, f"lens.panel.{panel_type}", "true")
+    else:
+        mlflow.set_tag("lens.version", __version__)
+        mlflow.set_tag(f"lens.panel.{panel_type}", "true")
     return payload

@@ -10,7 +10,7 @@ from sklearn.metrics import r2_score
 
 from model_landscape.lens._plotly_theme import lens_layout
 from model_landscape.lens._quickfn import quickfn
-from model_landscape.lens.regressor._utils import predict_values
+from model_landscape.lens.regressor._utils import as_1d_float, predict_values
 
 
 def _residuals(y_true: np.ndarray, y_pred: np.ndarray) -> np.ndarray:
@@ -25,30 +25,46 @@ def _build(
     y_pred_train: Any = None,
     **layout: Any,
 ) -> tuple:
-    y_true = np.asarray(y_true, dtype=float)
-    y_pred = np.asarray(y_pred, dtype=float)
-    res = _residuals(y_true, y_pred)
-    r2 = float(r2_score(y_true, y_pred))
+    if (y_true_train is None) != (y_pred_train is None):
+        raise ValueError("Provide both y_true_train and y_pred_train together, or neither.")
+
+    y_true_1d = as_1d_float(y_true, "y_true")
+    y_pred_1d = as_1d_float(y_pred, "y_pred")
+    if y_true_1d.shape != y_pred_1d.shape:
+        raise ValueError(
+            f"y_true and y_pred length mismatch: {y_true_1d.shape[0]} vs {y_pred_1d.shape[0]}"
+        )
+    res = _residuals(y_true_1d, y_pred_1d)
+    r2 = float(r2_score(y_true_1d, y_pred_1d))
 
     fig = go.Figure()
+    train_rows: list[dict[str, float]] | None = None
     if y_true_train is not None and y_pred_train is not None:
-        y_true_train = np.asarray(y_true_train, dtype=float)
-        y_pred_train = np.asarray(y_pred_train, dtype=float)
-        res_train = _residuals(y_true_train, y_pred_train)
+        y_true_tr = as_1d_float(y_true_train, "y_true_train")
+        y_pred_tr = as_1d_float(y_pred_train, "y_pred_train")
+        if y_true_tr.shape != y_pred_tr.shape:
+            raise ValueError(
+                "y_true_train and y_pred_train length mismatch: "
+                f"{y_true_tr.shape[0]} vs {y_pred_tr.shape[0]}"
+            )
+        res_train = _residuals(y_true_tr, y_pred_tr)
         fig.add_trace(
             go.Scatter(
-                x=y_pred_train,
+                x=y_pred_tr,
                 y=res_train,
                 mode="markers",
-                name=f"train (R²={r2_score(y_true_train, y_pred_train):.3f})",
+                name=f"train (R²={r2_score(y_true_tr, y_pred_tr):.3f})",
                 marker=dict(size=5, opacity=0.4),
                 hovertemplate="y_pred=%{x:.3f}<br>residual=%{y:.3f}<extra></extra>",
             )
         )
+        train_rows = [
+            {"y_pred": float(p), "residual": float(r)} for p, r in zip(y_pred_tr, res_train)
+        ]
 
     fig.add_trace(
         go.Scatter(
-            x=y_pred,
+            x=y_pred_1d,
             y=res,
             mode="markers",
             name=f"test (R²={r2:.3f})",
@@ -66,17 +82,12 @@ def _build(
         )
     )
 
-    data = {
-        "test": [{"y_pred": float(p), "residual": float(r)} for p, r in zip(y_pred, res)],
+    data: dict[str, Any] = {
+        "test": [{"y_pred": float(p), "residual": float(r)} for p, r in zip(y_pred_1d, res)],
         "r2": r2,
     }
-    if y_true_train is not None:
-        data["train"] = [
-            {"y_pred": float(p), "residual": float(r)}
-            for p, r in zip(
-                y_pred_train, _residuals(np.asarray(y_true_train, dtype=float), y_pred_train)
-            )
-        ]
+    if train_rows is not None:
+        data["train"] = train_rows
     return fig, data
 
 
@@ -100,6 +111,8 @@ def residuals(
             plots train residuals as a lighter overlay.
         y_train: Optional training targets (see ``X_train``).
     """
+    if (X_train is None) != (y_train is None):
+        raise ValueError("Provide both X_train and y_train together, or neither.")
     y_pred = predict_values(model, X)
     y_pred_train = predict_values(model, X_train) if X_train is not None else None
     return _build(y, y_pred, y_true_train=y_train, y_pred_train=y_pred_train, **layout)

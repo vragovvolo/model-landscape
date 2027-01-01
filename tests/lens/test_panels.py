@@ -2,9 +2,11 @@ import json
 from pathlib import Path
 
 import mlflow
+import numpy as np
 import pandas as pd
 import pytest
 
+from model_landscape.lens._artifacts import dumps_strict_json
 from model_landscape.lens.panels import log_panel
 
 
@@ -51,3 +53,72 @@ def test_log_panel_sets_tags(experiment_id):
     client = mlflow.tracking.MlflowClient()
     run_data = client.get_run(run.info.run_id)
     assert run_data.data.tags.get("lens.panel.roc_curve") == "true"
+
+
+def test_log_panel_does_not_set_tag_on_artifact_write_failure(experiment_id, monkeypatch):
+    mlflow.set_experiment(experiment_id=experiment_id)
+
+    def _fail_upload(*args, **kwargs):
+        raise OSError("artifact upload failed")
+
+    monkeypatch.setattr(mlflow, "log_artifact", _fail_upload)
+
+    with mlflow.start_run() as run:
+        with pytest.raises(OSError, match="artifact upload failed"):
+            log_panel("roc_curve", {"auc": 0.9})
+
+    client = mlflow.tracking.MlflowClient()
+    run_data = client.get_run(run.info.run_id)
+    assert "lens.panel.roc_curve" not in run_data.data.tags
+    assert "lens.version" not in run_data.data.tags
+
+
+def test_strict_json_sanitizes_nan_and_inf(experiment_id):
+    mlflow.set_experiment(experiment_id=experiment_id)
+    payload = {
+        "nan": float("nan"),
+        "pos_inf": float("inf"),
+        "neg_inf": float("-inf"),
+        "np_vals": np.array([1.0, np.nan, np.inf, -np.inf]),
+        "nested": [{"score": np.float64("nan")}, {"ok": np.int64(42)}],
+    }
+
+    text = dumps_strict_json(payload)
+    assert "NaN" not in text
+    assert "Infinity" not in text
+
+    def _reject_constant(token: str):
+        raise ValueError(f"Non-standard JSON token: {token}")
+
+    parsed = json.loads(text, parse_constant=_reject_constant)
+    assert parsed["nan"] is None
+    assert parsed["pos_inf"] is None
+    assert parsed["neg_inf"] is None
+    assert parsed["np_vals"] == [1.0, None, None, None]
+    assert parsed["nested"] == [{"score": None}, {"ok": 42}]
+
+    with mlflow.start_run() as run:
+        log_panel("roc_curve", payload)
+
+    client = mlflow.tracking.MlflowClient()
+    path = client.download_artifacts(run.info.run_id, "lens/panels/roc_curve.json")
+    raw = Path(path).read_text()
+    assert "NaN" not in raw
+    assert "Infinity" not in raw
+    artifact = json.loads(raw, parse_constant=_reject_constant)
+    assert artifact["data"]["nan"] is None
+    assert artifact["data"]["pos_inf"] is None
+
+
+def test_strict_json_sanitizes_pandas_na_and_nat():
+    payload = {"na": pd.NA, "nat": pd.NaT, "list": [pd.NA, pd.NaT, 1]}
+    parsed = json.loads(dumps_strict_json(payload))
+    assert parsed == {"na": None, "nat": None, "list": [None, None, 1]}
+
+
+@pytest.mark.parametrize("reserved_key", ["type", "data", "schema_version", "lens_version"])
+def test_log_panel_rejects_reserved_keys_in_extra(experiment_id, reserved_key):
+    mlflow.set_experiment(experiment_id=experiment_id)
+    with mlflow.start_run():
+        with pytest.raises(ValueError, match="reserved panel keys"):
+            log_panel("roc_curve", {"auc": 0.9}, extra={reserved_key: "override"})

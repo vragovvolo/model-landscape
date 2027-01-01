@@ -13,6 +13,8 @@ from model_landscape.lens._config import (
     is_on_databricks,
 )
 
+__all__ = ["auto_log_context", "log"]
+
 
 def auto_log_context() -> dict[str, str]:
     """Log contextual metadata to the active MLflow run as lens-prefixed tags.
