@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import threading
+
 import dash
 import dash_bootstrap_components as dbc
 from dash import Input, Output, dcc, html
+from flask import Flask, jsonify, request
 
 # Private callbacks re-exported here so `tests/test_app.py` can import them
 # from a single stable location. Don't drop the noqa comments — ruff will
@@ -101,15 +104,50 @@ def create_app() -> dash.Dash:
 
     register_callbacks(app)
     register_request_teardown(app.server)
+
+    @app.server.route("/healthz", methods=["GET"])
+    def healthz():
+        return jsonify({"status": "ok"}), 200
+
+    @app.server.after_request
+    def _apply_security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if not request.path.startswith(("/assets/", "/_dash-component-suites/")):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     return app
 
 
-app = create_app()
-server = app.server
+_default_app: dash.Dash | None = None
+_default_app_lock = threading.Lock()
+
+
+def _get_default_app() -> dash.Dash:
+    global _default_app
+    with _default_app_lock:
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+
+
+def create_wsgi_app() -> Flask:
+    """Return the Flask WSGI callable for production servers such as Gunicorn."""
+    return create_app().server
+
+
+def __getattr__(name: str):
+    if name == "app":
+        return _get_default_app()
+    if name == "server":
+        return _get_default_app().server
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main() -> None:
-    app.run(host="0.0.0.0", port=settings.app_port, debug=False)
+    create_app().run(host="0.0.0.0", port=settings.app_port, debug=False)
 
 
 if __name__ == "__main__":

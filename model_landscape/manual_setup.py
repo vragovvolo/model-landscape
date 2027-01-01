@@ -13,7 +13,21 @@ REFRESH_JOB_PYPI_DEPENDENCIES: tuple[str, ...] = (
     "dash-bootstrap-components>=2.0,<3.0",
     "databricks-sdk>=0.81,<1.0",
     "databricks-sql-connector[pyarrow]>=3.7.5,<5.0",
+    "gunicorn>=22.0,<24.0",
     "psycopg[binary]>=3.2,<4.0",
+)
+
+APP_START_COMMAND: tuple[str, ...] = (
+    "gunicorn",
+    "--bind",
+    "0.0.0.0:8000",
+    "--workers",
+    "2",
+    "--threads",
+    "4",
+    "--timeout",
+    "120",
+    "model_landscape.app:create_wsgi_app()",
 )
 
 MANUAL_SOURCE_ITEMS: tuple[str, ...] = (
@@ -75,9 +89,10 @@ def build_manual_app_yaml(settings: ManualAppSettings) -> str:
     refresh_job_name = settings.resolved_refresh_job_name()
     lines = [
         "command:",
-        "  - python",
-        "  - -m",
-        "  - model_landscape.app",
+        *[
+            f"  - {_yaml_string(arg)}" if arg.isdigit() or ":" in arg else f"  - {arg}"
+            for arg in APP_START_COMMAND
+        ],
         "",
         "env:",
         "  - name: MLFLOW_TRACKING_URI",

@@ -83,6 +83,8 @@ variables:
         - pypi:
             package: databricks-sql-connector[pyarrow]>=3.7.5,<5.0
         - pypi:
+            package: gunicorn>=22.0,<24.0
+        - pypi:
             package: psycopg[binary]>=3.2,<4.0
 
 targets:

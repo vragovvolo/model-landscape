@@ -23,7 +23,17 @@ resources:
       # The CLI resolves bundle references and writes app.yaml at deployment.
       # Keep workspace-specific values here, not in the checked-in app.yaml.
       config:
-        command: [python, -m, model_landscape.app]
+        command:
+          - gunicorn
+          - --bind
+          - "0.0.0.0:8000"
+          - --workers
+          - "2"
+          - --threads
+          - "4"
+          - --timeout
+          - "120"
+          - "model_landscape.app:create_wsgi_app()"
         env:
           - name: MLFLOW_TRACKING_URI
             value: databricks

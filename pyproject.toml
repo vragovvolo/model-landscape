@@ -46,6 +46,7 @@ app = [
   "dash-bootstrap-components>=2.0,<3.0",
   "databricks-sdk>=0.81,<1.0",
   "databricks-sql-connector[pyarrow]>=3.7.5,<5.0",
+  "gunicorn>=22.0,<24.0",
   "psycopg[binary]>=3.2,<4.0",
 ]
 # `model_landscape.lens.export.to_delta`.

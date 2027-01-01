@@ -885,3 +885,32 @@ def test_update_shared_workflow_schedule_updates_only_schedule_field(monkeypatch
 
 def test_quartz_interval_hours_returns_none_for_fixed_hour_cron() -> None:
     assert refresh_jobs._quartz_interval_hours("0 0 5 * * ?") is None
+
+
+def test_build_refresh_job_named_params_omits_lakebase_when_disabled(monkeypatch) -> None:
+    monkeypatch.setattr(
+        refresh_jobs,
+        "settings",
+        SimpleNamespace(
+            sql_warehouse_id="wh-123",
+            refresh_job_id="",
+            refresh_job_name="model-landscape-refresh",
+            use_lakebase_read_model=False,
+            lakebase_host="lakebase.example.internal",
+            lakebase_port=5432,
+            lakebase_pguser="lakebase-user",
+            lakebase_sslmode="require",
+            lakebase_schema="model_landscape_ui",
+        ),
+    )
+
+    params = refresh_jobs.build_refresh_job_named_params(
+        model_key="fraud_model_demo",
+        control_plane_catalog="model_observability",
+        control_plane_schema="control_plane",
+        lakebase_instance_name="lb-instance",
+        lakebase_database_name="model_landscape_ui",
+    )
+
+    assert "use_lakebase_read_model" not in params
+    assert not any(key.startswith("lakebase_") for key in params)

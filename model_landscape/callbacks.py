@@ -2025,7 +2025,9 @@ def _render_labels_discovery(
 
 def _deployment_mode_prompt(session_data: dict | None):
     session = _session_config(session_data)
-    if session["lakebase_database_name"] or session["lakebase_instance_name"]:
+    if getattr(settings, "use_lakebase_read_model", True) and (
+        session["lakebase_database_name"] or session["lakebase_instance_name"]
+    ):
         return dbc.Badge(
             "Mode: Lakebase",
             color="success",
