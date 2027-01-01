@@ -101,12 +101,52 @@ def main() -> int:
     counts = run_refresh_cycle(
         repository, model_key=args.model_key, mode=args.mode, scope=effective_scope
     )
-    print(
-        "refresh-control-plane complete: "
-        f"scope={effective_scope} mode={args.mode} models={counts.models} drift_rows={counts.drift_rows} "
-        f"quality_rows={counts.quality_rows} performance_rows={counts.performance_rows} "
-        f"incident_rows={counts.incident_rows}"
+    selected_models = int(getattr(counts, "selected_models", counts.models))
+    succeeded_models = int(getattr(counts, "succeeded_models", counts.models))
+    failed_models = int(getattr(counts, "failed_models", 0))
+    skipped_models = int(getattr(counts, "skipped_models", 0))
+    failed_model_keys = tuple(getattr(counts, "failed_model_keys", ()))
+    failed_errors = dict(getattr(counts, "failed_errors", {}))
+    run_ids = tuple(getattr(counts, "run_ids", ()))
+    missing_requested = bool(getattr(counts, "missing_requested_model_key", False))
+    requested_model_key = str(
+        getattr(counts, "requested_model_key", "") or (args.model_key or "").strip()
     )
+
+    summary_parts = [
+        f"scope={effective_scope}",
+        f"mode={args.mode}",
+        f"selected={selected_models}",
+        f"succeeded={succeeded_models}",
+        f"failed={failed_models}",
+        f"skipped={skipped_models}",
+        f"models={counts.models}",
+        f"drift_rows={counts.drift_rows}",
+        f"quality_rows={counts.quality_rows}",
+        f"performance_rows={counts.performance_rows}",
+        f"incident_rows={counts.incident_rows}",
+    ]
+    if failed_model_keys:
+        summary_parts.append(f"failed_models={','.join(failed_model_keys)}")
+    if run_ids:
+        summary_parts.append(f"run_ids={','.join(run_ids)}")
+    print(f"refresh-control-plane complete: {' '.join(summary_parts)}")
+
+    if missing_requested:
+        raise RuntimeError(
+            f"Refresh job failed: requested monitor {requested_model_key!r} is not active or does not exist."
+        )
+    if failed_models > 0:
+        error_details = "; ".join(
+            f"{key}: {failed_errors.get(key, 'unknown error')}" for key in failed_model_keys
+        )
+        run_id_detail = f" (run_ids={','.join(run_ids)})" if run_ids else ""
+        model_list = ", ".join(failed_model_keys) if failed_model_keys else "unknown"
+        detail_suffix = f": {error_details}" if error_details else ""
+        raise RuntimeError(
+            f"Refresh job failed for {failed_models} of {selected_models} selected monitor(s) "
+            f"[{model_list}]{run_id_detail}{detail_suffix}"
+        )
     return 0
 
 

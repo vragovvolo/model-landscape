@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_REFRESH_TIMEOUT_SECONDS = 14400
+DEFAULT_REFRESH_STALE_RUN_BUFFER_MINUTES = 15
+DEFAULT_REFRESH_STALE_RUN_MINUTES = (
+    math.ceil(DEFAULT_REFRESH_TIMEOUT_SECONDS / 60) + DEFAULT_REFRESH_STALE_RUN_BUFFER_MINUTES
+)
 
 
 def _env_string(name: str, default: str = "") -> str:
@@ -66,6 +73,17 @@ def _default_allow_session_namespace_override() -> bool:
     return not bool(_env_string("DATABRICKS_APP_PORT", ""))
 
 
+def _default_refresh_stale_run_minutes() -> int:
+    timeout_seconds = _env_int(
+        "REFRESH_TIMEOUT_SECONDS", DEFAULT_REFRESH_TIMEOUT_SECONDS, min_value=60
+    )
+    aligned_default = max(
+        DEFAULT_REFRESH_STALE_RUN_MINUTES,
+        math.ceil(timeout_seconds / 60) + DEFAULT_REFRESH_STALE_RUN_BUFFER_MINUTES,
+    )
+    return _env_int("REFRESH_STALE_RUN_MINUTES", aligned_default, min_value=1)
+
+
 @dataclass(frozen=True)
 class Settings:
     app_title: str = field(default_factory=lambda: _env_string("APP_TITLE", "Model Landscape"))
@@ -116,9 +134,7 @@ class Settings:
     refresh_failure_backoff_minutes: int = field(
         default_factory=lambda: _env_int("REFRESH_FAILURE_BACKOFF_MINUTES", 30, min_value=0)
     )
-    refresh_stale_run_minutes: int = field(
-        default_factory=lambda: _env_int("REFRESH_STALE_RUN_MINUTES", 75, min_value=1)
-    )
+    refresh_stale_run_minutes: int = field(default_factory=_default_refresh_stale_run_minutes)
     refresh_window_settle_hours: int = field(
         default_factory=lambda: _env_int("REFRESH_WINDOW_SETTLE_HOURS", 24, min_value=0)
     )

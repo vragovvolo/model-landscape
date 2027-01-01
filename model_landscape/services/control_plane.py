@@ -1327,12 +1327,39 @@ class ControlPlaneRepository:
 
     def upsert_monitor_runtime_state(self, state: MonitorRuntimeState) -> None:
         self._warehouse.execute_params(
-            f"DELETE FROM {self._table_names.monitor_runtime_state} WHERE model_key = %s",
-            (state.model_key,),
-        )
-        self._warehouse.execute_params(
             f"""
-            INSERT INTO {self._table_names.monitor_runtime_state} (
+            MERGE INTO {self._table_names.monitor_runtime_state} AS target
+            USING (
+                SELECT
+                    %s AS model_key,
+                    %s AS bootstrap_status,
+                    CAST(%s AS TIMESTAMP) AS last_drift_refresh_at,
+                    CAST(%s AS TIMESTAMP) AS last_performance_refresh_at,
+                    CAST(%s AS TIMESTAMP) AS next_drift_due_at,
+                    CAST(%s AS TIMESTAMP) AS next_performance_due_at,
+                    %s AS last_label_watermark,
+                    %s AS last_run_status,
+                    %s AS last_run_error,
+                    CAST(%s AS TIMESTAMP) AS last_run_started_at,
+                    CAST(%s AS TIMESTAMP) AS last_run_completed_at,
+                    CAST(%s AS TIMESTAMP) AS backoff_until,
+                    %s AS consecutive_failures
+            ) AS source
+            ON target.model_key = source.model_key
+            WHEN MATCHED THEN UPDATE SET
+                bootstrap_status = source.bootstrap_status,
+                last_drift_refresh_at = source.last_drift_refresh_at,
+                last_performance_refresh_at = source.last_performance_refresh_at,
+                next_drift_due_at = source.next_drift_due_at,
+                next_performance_due_at = source.next_performance_due_at,
+                last_label_watermark = source.last_label_watermark,
+                last_run_status = source.last_run_status,
+                last_run_error = source.last_run_error,
+                last_run_started_at = source.last_run_started_at,
+                last_run_completed_at = source.last_run_completed_at,
+                backoff_until = source.backoff_until,
+                consecutive_failures = source.consecutive_failures
+            WHEN NOT MATCHED THEN INSERT (
                 model_key, bootstrap_status,
                 last_drift_refresh_at, last_performance_refresh_at,
                 next_drift_due_at, next_performance_due_at,
@@ -1340,12 +1367,12 @@ class ControlPlaneRepository:
                 last_run_started_at, last_run_completed_at,
                 backoff_until, consecutive_failures
             ) VALUES (
-                %s, %s,
-                CAST(%s AS TIMESTAMP), CAST(%s AS TIMESTAMP),
-                CAST(%s AS TIMESTAMP), CAST(%s AS TIMESTAMP),
-                %s, %s, %s,
-                CAST(%s AS TIMESTAMP), CAST(%s AS TIMESTAMP),
-                CAST(%s AS TIMESTAMP), %s
+                source.model_key, source.bootstrap_status,
+                source.last_drift_refresh_at, source.last_performance_refresh_at,
+                source.next_drift_due_at, source.next_performance_due_at,
+                source.last_label_watermark, source.last_run_status, source.last_run_error,
+                source.last_run_started_at, source.last_run_completed_at,
+                source.backoff_until, source.consecutive_failures
             )
             """,
             (
@@ -2458,7 +2485,7 @@ class ControlPlaneRepository:
         keep = max(1, int(keep))
         frame = self._warehouse.query_params(
             f"""
-            SELECT generation_id
+            SELECT generation_id, CAST(published_at AS STRING) AS published_at
             FROM {self._table_names.refresh_runs}
             WHERE model_key = %s
               AND generation_id IS NOT NULL
@@ -2469,21 +2496,71 @@ class ControlPlaneRepository:
             """,
             (model_key,),
         )
-        generation_ids = [
-            _as_text(row.get("generation_id")).strip()
-            for _, row in frame.iterrows()
-            if _as_text(row.get("generation_id")).strip()
-        ]
+        generation_ids: list[str] = []
+        kept_published_timestamps: list[tuple[pd.Timestamp, str]] = []
+        for _, row in frame.head(keep).iterrows():
+            generation_id = _as_text(row.get("generation_id")).strip()
+            if not generation_id:
+                continue
+            if generation_id not in generation_ids:
+                generation_ids.append(generation_id)
+            published_at_text = _as_text(row.get("published_at")).strip()
+            if published_at_text:
+                parsed = pd.to_datetime(published_at_text, errors="coerce", utc=True)
+                if not pd.isna(parsed):
+                    kept_published_timestamps.append((pd.Timestamp(parsed), published_at_text))
         if not generation_ids:
             return
-        placeholders = ", ".join(["%s"] * len(generation_ids))
-        params = (model_key, *generation_ids)
+        oldest_kept_published_at = (
+            min(kept_published_timestamps, key=lambda item: item[0])[1]
+            if kept_published_timestamps
+            else None
+        )
+        running_frame = self._warehouse.query_params(
+            f"""
+            SELECT DISTINCT run_id
+            FROM {self._table_names.refresh_runs}
+            WHERE model_key = %s
+              AND status = 'running'
+              AND run_id IS NOT NULL
+              AND run_id <> ''
+            """,
+            (model_key,),
+        )
+        running_run_ids = [
+            _as_text(row.get("run_id")).strip()
+            for _, row in running_frame.iterrows()
+            if _as_text(row.get("run_id")).strip()
+        ]
+        protected_ids = list(dict.fromkeys([*generation_ids, *running_run_ids]))
+        placeholders = ", ".join(["%s"] * len(protected_ids))
+        newer_published_clause = ""
+        params_list: list[object] = [model_key, *protected_ids, model_key]
+        if oldest_kept_published_at:
+            newer_published_clause = f"""
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {self._table_names.refresh_runs} AS newer_published
+                      WHERE newer_published.model_key = %s
+                        AND newer_published.published_at IS NOT NULL
+                        AND newer_published.published_at >= CAST(%s AS TIMESTAMP)
+                        AND newer_published.generation_id = _t.source_run_id
+                  )"""
+            params_list.extend([model_key, oldest_kept_published_at])
+        params = tuple(params_list)
         for table_name in self._generation_scoped_tables(include_quality_metrics=True):
             self._warehouse.execute_params(
                 f"""
-                DELETE FROM {table_name}
-                WHERE model_key = %s
-                  AND COALESCE(source_run_id, '') NOT IN ({placeholders})
+                DELETE FROM {table_name} AS _t
+                WHERE _t.model_key = %s
+                  AND COALESCE(_t.source_run_id, '') NOT IN ({placeholders})
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {self._table_names.refresh_runs} AS active_runs
+                      WHERE active_runs.model_key = %s
+                        AND active_runs.status = 'running'
+                        AND active_runs.run_id = _t.source_run_id
+                  ){newer_published_clause}
                 """,
                 params,
             )
@@ -2585,6 +2662,7 @@ class ControlPlaneRepository:
                 generation_id = %s,
                 published_at = CAST(%s AS TIMESTAMP)
             WHERE run_id = %s
+              AND status = 'running'
             """,
             (
                 status,
@@ -2600,6 +2678,15 @@ class ControlPlaneRepository:
                 run_id,
             ),
         )
+        if publish and status == "completed":
+            try:
+                self._sync_read_model()
+            except Exception as error:
+                logger.warning(
+                    "Post-publish Lakebase read-model sync failed for run %s: %s",
+                    run_id,
+                    error,
+                )
 
     def update_refresh_run_metadata(
         self,
@@ -2760,10 +2847,16 @@ class ControlPlaneRepository:
         return [row.to_dict() for _, row in frame.iterrows()]
 
     def get_latest_refresh_run(
-        self, model_key: str, scope: str, statuses: tuple[str, ...] | None = None
+        self,
+        model_key: str,
+        scope: str | None = None,
+        statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
-        filters = ["model_key = %s", "scope = %s"]
-        params: list[object] = [model_key, scope]
+        filters = ["model_key = %s"]
+        params: list[object] = [model_key]
+        if scope:
+            filters.append("scope = %s")
+            params.append(scope)
         if statuses:
             placeholders = ", ".join(["%s"] * len(statuses))
             filters.append(f"status IN ({placeholders})")
@@ -2781,6 +2874,9 @@ class ControlPlaneRepository:
         if frame.empty:
             return None
         return frame.iloc[0].to_dict()
+
+    def has_running_refresh_run(self, model_key: str) -> bool:
+        return self.get_latest_refresh_run(model_key, scope=None, statuses=("running",)) is not None
 
     def get_stale_running_refresh_runs(self, started_before: str) -> list[dict[str, Any]]:
         frame = self._warehouse.query_params(
@@ -3238,7 +3334,8 @@ class ControlPlaneRepository:
             result.incident_history_rows, source_run_id=generation_id
         )
         self._rewrite_quality_summary(model_key, source_run_id=generation_id)
-        self._sync_read_model()
+        if not source_run_id:
+            self._sync_read_model()
 
     def append_refresh_result(
         self, model_key: str, result: RefreshResult, source_run_id: str | None = None
@@ -3441,7 +3538,8 @@ class ControlPlaneRepository:
             result.incident_history_rows, source_run_id=generation_id
         )
         self._rewrite_quality_summary(model_key, source_run_id=generation_id)
-        self._sync_read_model()
+        if not source_run_id:
+            self._sync_read_model()
 
     def _insert_drift_rows(self, rows: list[dict], *, source_run_id: str | None = None) -> None:
         payload = [

@@ -15,6 +15,7 @@ from model_landscape.domain.models import (
     InferenceContract,
     MLflowLineage,
     MonitorConfig,
+    MonitorRuntimeState,
     RefreshResult,
 )
 from model_landscape.services import refresh_runner as refresh_runner_module
@@ -1810,7 +1811,7 @@ def test_ensure_control_plane_queues_performance_repair_when_daily_label_metrics
     runtime_inserts = [
         params
         for sql, params in warehouse.executed_params
-        if "INSERT INTO model_observability.control_plane.monitor_runtime_state" in sql
+        if "MERGE INTO model_observability.control_plane.monitor_runtime_state" in sql
     ]
     assert runtime_inserts
     latest = runtime_inserts[-1]
@@ -1997,7 +1998,7 @@ def test_ensure_monitor_runtime_state_upgrades_stale_pending_when_bootstrap_comp
     runtime_upserts = [
         params
         for sql, params in repository._warehouse.executed_params
-        if "INSERT INTO model_observability.control_plane.monitor_runtime_state" in sql
+        if "MERGE INTO model_observability.control_plane.monitor_runtime_state" in sql
     ]
     assert runtime_upserts
     assert runtime_upserts[-1][1] == "completed"
@@ -4043,3 +4044,191 @@ def test_append_refresh_result_incident_and_class_profile_delete_semantics() -> 
         "DELETE FROM model_observability.control_plane.incidents" in sql
         for sql, _ in gap_warehouse.executed_params
     )
+
+
+def _assert_valid_sql_params(sql: str, params: tuple) -> None:
+    from model_landscape.services.warehouse import WarehouseConnection
+
+    warehouse = WarehouseConnection.__new__(WarehouseConnection)
+    resolved_sql, resolved_params = warehouse._resolve_params(sql, params)
+    assert len(resolved_params) == len(params)
+    assert "%s" not in resolved_sql
+
+
+def test_upsert_monitor_runtime_state_uses_atomic_merge_without_delete() -> None:
+    warehouse = FakeWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="completed",
+            last_drift_refresh_at="2026-01-20T00:00:00+00:00",
+            next_drift_due_at="2026-01-20T06:00:00+00:00",
+            last_label_watermark="2026-01-20T00:00:00|10",
+            last_run_status="completed",
+            consecutive_failures=0,
+        )
+    )
+
+    assert len(warehouse.executed_params) == 1
+    sql, params = warehouse.executed_params[0]
+    _assert_valid_sql_params(sql, params)
+    assert "MERGE INTO model_observability.control_plane.monitor_runtime_state AS target" in sql
+    assert "WHEN MATCHED THEN UPDATE SET" in sql
+    assert "WHEN NOT MATCHED THEN INSERT" in sql
+    assert not any(
+        "DELETE FROM model_observability.control_plane.monitor_runtime_state" in stmt
+        for stmt, _ in warehouse.executed_params
+    )
+    assert params[0] == "payments_risk_v1"
+    assert params[1] == "completed"
+    assert params[6] == "2026-01-20T00:00:00|10"
+
+
+def test_prune_published_generations_preserves_running_and_newer_published_runs() -> None:
+    class _PruneWarehouse(FakeWarehouse):
+        def query_params(self, sql: str, params: tuple) -> pd.DataFrame:
+            self.query_param_calls.append((sql, params))
+            if "SELECT generation_id" in sql and "refresh_runs" in sql:
+                return pd.DataFrame(
+                    [
+                        {
+                            "generation_id": "gen-latest",
+                            "published_at": "2026-01-21T00:05:00+00:00",
+                        },
+                        {
+                            "generation_id": "gen-prev",
+                            "published_at": "2026-01-20T00:05:00+00:00",
+                        },
+                    ]
+                )
+            if "SELECT DISTINCT run_id" in sql and "status = 'running'" in sql:
+                return pd.DataFrame([{"run_id": "run-in-flight"}])
+            return super().query_params(sql, params)
+
+    warehouse = _PruneWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+
+    repository.prune_published_generations("payments_risk_v1", keep=0)
+
+    gen_queries = [
+        (sql, params)
+        for sql, params in warehouse.query_param_calls
+        if "SELECT generation_id" in sql
+    ]
+    assert gen_queries
+    assert "LIMIT 1" in gen_queries[0][0]
+    assert "CAST(published_at AS STRING) AS published_at" in gen_queries[0][0]
+    for sql, params in warehouse.query_param_calls:
+        _assert_valid_sql_params(sql, params)
+
+    delete_calls = [
+        (sql, params)
+        for sql, params in warehouse.executed_params
+        if "DELETE FROM model_observability.control_plane." in sql
+    ]
+    assert len(delete_calls) == len(
+        repository._generation_scoped_tables(include_quality_metrics=True)
+    )
+    for sql, params in delete_calls:
+        _assert_valid_sql_params(sql, params)
+        assert "active_runs.status = 'running'" in sql
+        assert "active_runs.run_id = _t.source_run_id" in sql
+        assert "= COALESCE(_t.source_run_id" not in sql
+        assert "newer_published.published_at >= CAST(%s AS TIMESTAMP)" in sql
+        assert "newer_published.generation_id = _t.source_run_id" in sql
+        assert "gen-latest" in params
+        assert "gen-prev" not in params
+        assert "run-in-flight" in params
+        assert "2026-01-21T00:05:00+00:00" in params
+
+    warehouse.executed_params.clear()
+    repository.prune_published_generations("payments_risk_v1", keep=2)
+    keep2_sql, keep2_params = warehouse.executed_params[0]
+    _assert_valid_sql_params(keep2_sql, keep2_params)
+    assert "gen-latest" in keep2_params
+    assert "gen-prev" in keep2_params
+    assert "2026-01-20T00:05:00+00:00" in keep2_params
+
+
+def test_staged_writes_do_not_sync_read_model_until_complete_refresh_run_publishes() -> None:
+    warehouse = FakeWarehouse()
+    read_model = FakeReadModel()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+        read_model=read_model,
+    )
+    empty_result = RefreshResult(
+        drift_rows=[],
+        quality_rows=[],
+        performance_rows=[],
+        incident_rows=[],
+    )
+
+    repository.replace_all_refresh_results(
+        "payments_risk_v1", empty_result, source_run_id="gen-staged"
+    )
+    repository.append_refresh_result("payments_risk_v1", empty_result, source_run_id="gen-staged")
+    assert read_model.synced == []
+
+    repository.complete_refresh_run("gen-staged", status="failed", error_message="boom")
+    assert read_model.synced == []
+
+    repository.complete_refresh_run(
+        "gen-staged",
+        status="completed",
+        generation_id="gen-staged",
+        publish=True,
+    )
+    assert len(read_model.synced) == 1
+
+    # Direct non-staged legacy call (source_run_id=None) still syncs immediately.
+    repository.replace_refresh_result("payments_risk_v1", empty_result)
+    assert len(read_model.synced) == 2
+
+
+def test_complete_refresh_run_isolates_read_model_sync_failure() -> None:
+    warehouse = FakeWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+
+    def _boom() -> None:
+        raise RuntimeError("lakebase connection reset")
+
+    repository._sync_read_model = _boom  # type: ignore[method-assign]
+
+    repository.complete_refresh_run(
+        "run-1",
+        status="completed",
+        generation_id="run-1",
+        publish=True,
+    )
+
+    sql, params = warehouse.executed_params[-1]
+    _assert_valid_sql_params(sql, params)
+    assert "UPDATE model_observability.control_plane.refresh_runs" in sql
+    assert "AND status = 'running'" in sql
+    assert params[0] == "completed"
+    assert params[-1] == "run-1"
+
+
+def test_has_running_refresh_run_checks_all_scopes() -> None:
+    warehouse = FakeWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+
+    assert repository.has_running_refresh_run("payments_risk_v1") is True
+    sql, params = warehouse.query_param_calls[-1]
+    _assert_valid_sql_params(sql, params)
+    assert "scope = %s" not in sql
+    assert "status IN (%s)" in sql
+    assert params == ("payments_risk_v1", "running")

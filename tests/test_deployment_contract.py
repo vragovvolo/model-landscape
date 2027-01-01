@@ -299,3 +299,13 @@ def test_manual_setup_dependencies_and_security_env_stay_in_sync() -> None:
     assert rendered["command"] == template["command"]
     assert env["MLFLOW_TRACKING_URI"] == "databricks"
     assert env["REQUIRE_USER_AUTH"] == "true"
+
+
+def test_scheduled_refresh_job_disables_task_retries_so_backoff_cannot_mask_failures() -> None:
+    job = yaml.safe_load((REPO_ROOT / "resources/jobs.yml").read_text())["resources"]["jobs"][
+        "refresh_control_plane"
+    ]
+    task = job["tasks"][0]
+
+    assert task["max_retries"] == 0
+    assert "min_retry_interval_millis" not in task

@@ -30,7 +30,7 @@ def test_settings_below_minimum_env_falls_back_without_import_error(monkeypatch,
 
     module = _reload_config()
 
-    assert module.settings.refresh_stale_run_minutes == 75
+    assert module.settings.refresh_stale_run_minutes == 255
     assert "REFRESH_STALE_RUN_MINUTES='0' is below minimum 1" in caplog.text
     monkeypatch.delenv("REFRESH_STALE_RUN_MINUTES", raising=False)
     _reload_config()
@@ -161,3 +161,19 @@ def test_invalid_require_user_auth_value_fails_closed_when_app_port_set(
     assert current.require_user_auth is True
     assert current.allow_session_namespace_override is False
     assert "not a valid boolean" in caplog.text
+
+
+def test_refresh_stale_run_minutes_aligns_with_refresh_timeout(monkeypatch) -> None:
+    monkeypatch.delenv("REFRESH_STALE_RUN_MINUTES", raising=False)
+    monkeypatch.delenv("REFRESH_TIMEOUT_SECONDS", raising=False)
+
+    default_settings = config_module.Settings()
+    assert default_settings.refresh_stale_run_minutes == 255
+
+    monkeypatch.setenv("REFRESH_TIMEOUT_SECONDS", "21600")
+    longer_timeout = config_module.Settings()
+    assert longer_timeout.refresh_stale_run_minutes == 375
+
+    monkeypatch.setenv("REFRESH_STALE_RUN_MINUTES", "90")
+    explicit_override = config_module.Settings()
+    assert explicit_override.refresh_stale_run_minutes == 90

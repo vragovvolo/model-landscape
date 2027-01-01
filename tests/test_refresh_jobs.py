@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from model_landscape.services import refresh_jobs
 
 
@@ -914,3 +916,81 @@ def test_build_refresh_job_named_params_omits_lakebase_when_disabled(monkeypatch
 
     assert "use_lakebase_read_model" not in params
     assert not any(key.startswith("lakebase_") for key in params)
+
+
+def test_trigger_refresh_job_maps_backfill_scope_to_bootstrap(monkeypatch) -> None:
+    monkeypatch.setattr(
+        refresh_jobs,
+        "settings",
+        SimpleNamespace(
+            sql_warehouse_id="wh-123",
+            refresh_job_id="321",
+            refresh_job_name="model-landscape-refresh",
+            bootstrap_refresh_job_id="654",
+            bootstrap_refresh_job_name="model-landscape-bootstrap-refresh",
+            lakebase_host="",
+            lakebase_port=5432,
+            lakebase_pguser="",
+            lakebase_sslmode="require",
+            lakebase_schema="model_landscape_ui",
+        ),
+    )
+
+    class FakeJobs:
+        def __init__(self) -> None:
+            self.run_call = None
+
+        def run_now(self, **kwargs):
+            self.run_call = kwargs
+            return _fake_run_response(777)
+
+    fake_jobs = FakeJobs()
+    fake_workspace = SimpleNamespace(jobs=fake_jobs)
+
+    trigger = refresh_jobs.trigger_refresh_job(
+        model_key="fraud_model_demo",
+        control_plane_catalog="model_observability",
+        control_plane_schema="control_plane",
+        scope="backfill",
+        workspace_client=fake_workspace,
+    )
+
+    assert trigger.job_id == 654
+    assert trigger.workflow_kind == "bootstrap"
+    assert fake_jobs.run_call is not None
+    assert fake_jobs.run_call["job_parameters"]["scope"] == "bootstrap"
+
+
+def test_build_refresh_job_named_params_normalizes_backfill_and_rejects_unknown_scope(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        refresh_jobs,
+        "settings",
+        SimpleNamespace(
+            sql_warehouse_id="wh-123",
+            refresh_job_id="",
+            refresh_job_name="model-landscape-refresh",
+            lakebase_host="",
+            lakebase_port=5432,
+            lakebase_pguser="",
+            lakebase_sslmode="require",
+            lakebase_schema="model_landscape_ui",
+        ),
+    )
+
+    params = refresh_jobs.build_refresh_job_named_params(
+        model_key="fraud_model_demo",
+        control_plane_catalog="model_observability",
+        control_plane_schema="control_plane",
+        scope="backfill",
+    )
+    assert params["scope"] == "bootstrap"
+
+    with pytest.raises(refresh_jobs.RefreshJobConfigError, match="Unsupported refresh scope"):
+        refresh_jobs.build_refresh_job_named_params(
+            model_key="fraud_model_demo",
+            control_plane_catalog="model_observability",
+            control_plane_schema="control_plane",
+            scope="invalid_scope",
+        )

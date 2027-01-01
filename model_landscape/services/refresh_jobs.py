@@ -84,6 +84,23 @@ class SharedWorkflowScheduleStatus:
 
 
 SCHEDULE_INTERVAL_OPTIONS: tuple[int, ...] = (1, 3, 6, 12, 24)
+_REFRESH_JOB_SCOPES: frozenset[str] = frozenset(
+    {"scheduler", "bootstrap", "drift_quality", "performance_repair"}
+)
+_REFRESH_JOB_SCOPE_ALIASES: dict[str, str] = {"backfill": "bootstrap"}
+
+
+def _normalize_refresh_job_scope(scope: object) -> str:
+    cleaned = _clean(scope).lower()
+    if not cleaned:
+        return "scheduler"
+    normalized = _REFRESH_JOB_SCOPE_ALIASES.get(cleaned, cleaned)
+    if normalized not in _REFRESH_JOB_SCOPES:
+        allowed = ", ".join(sorted(_REFRESH_JOB_SCOPES))
+        raise RefreshJobConfigError(
+            f"Unsupported refresh scope {scope!r}. Expected one of: {allowed}."
+        )
+    return normalized
 
 
 def run_now_permission_guidance(job_id: int | None) -> str | None:
@@ -722,11 +739,12 @@ def build_refresh_job_named_params(
             "SQL_WAREHOUSE_ID is not configured for refresh job execution. For Git-based app deploys, set a literal SQL_WAREHOUSE_ID value in app.yaml."
         )
 
+    normalized_scope = _normalize_refresh_job_scope(scope)
     params: dict[str, str] = {
         "warehouse_id": warehouse_id,
         "control_plane_catalog": _clean(control_plane_catalog),
         "control_plane_schema": _clean(control_plane_schema),
-        "scope": _clean(scope) or "scheduler",
+        "scope": normalized_scope,
     }
     if _clean(model_key):
         params["model_key"] = _clean(model_key)
@@ -880,10 +898,8 @@ def trigger_refresh_job(
     workspace_client=None,
 ) -> RefreshJobTrigger:
     client = workspace_client or _workspace_client()
-    resolved_scope = _clean(scope).lower() or "scheduler"
-    requested_workflow_kind = (
-        "bootstrap" if resolved_scope in {"bootstrap", "backfill"} else "shared"
-    )
+    normalized_scope = _normalize_refresh_job_scope(scope)
+    requested_workflow_kind = "bootstrap" if normalized_scope == "bootstrap" else "shared"
     configured_bootstrap = _configured_job_selector("bootstrap")[0] != "none"
     workflow_kind = requested_workflow_kind
     used_shared_fallback = False
@@ -903,7 +919,7 @@ def trigger_refresh_job(
         lakebase_instance_name=lakebase_instance_name,
         lakebase_database_name=lakebase_database_name,
         lakebase_schema=lakebase_schema,
-        scope=scope,
+        scope=normalized_scope,
     )
     waiter = client.jobs.run_now(
         job_id=job_id,
