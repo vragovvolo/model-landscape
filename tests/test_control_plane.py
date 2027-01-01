@@ -2158,11 +2158,17 @@ def test_run_refresh_cycle_skips_replacing_results_when_not_enough_data() -> Non
     assert repository.completed_runs[0]["status"] == "skipped"
 
 
-def test_run_refresh_cycle_bootstrap_logs_skip_reason_for_backoff(capsys) -> None:
+def test_run_refresh_cycle_bootstrap_logs_skip_reason_for_backoff(capsys, monkeypatch) -> None:
+    deadline = "2026-06-01T12:00:00+00:00"
+    monkeypatch.setattr(
+        refresh_runner_module,
+        "_utc_now",
+        lambda: pd.Timestamp("2026-06-01T11:59:59+00:00"),
+    )
     repository = BootstrapSelectionSkipRepository()
     repository.runtime_states[repository.config.model_key] = _runtime_state(
         repository.config.model_key,
-        backoff_until="2026-12-31T00:00:00+00:00",
+        backoff_until=deadline,
         last_run_status="failed",
         consecutive_failures=1,
     )
@@ -2176,6 +2182,43 @@ def test_run_refresh_cycle_bootstrap_logs_skip_reason_for_backoff(capsys) -> Non
     assert f"model_key={repository.config.model_key}" in captured.out
     assert "reason=recent_failure_backoff" in captured.out
     assert "stage=bootstrap candidates=0 selected=0" in captured.out
+
+
+@pytest.mark.parametrize(
+    ("now_iso", "should_select"),
+    [
+        ("2026-06-01T11:59:59+00:00", False),  # before backoff deadline
+        ("2026-06-01T12:00:00+00:00", True),  # exactly at backoff deadline
+        ("2026-06-01T12:00:01+00:00", True),  # after backoff deadline
+    ],
+)
+def test_run_refresh_cycle_bootstrap_backoff_deadline_boundaries(
+    capsys, monkeypatch, now_iso: str, should_select: bool
+) -> None:
+    monkeypatch.setattr(
+        refresh_runner_module,
+        "_utc_now",
+        lambda: pd.Timestamp(now_iso),
+    )
+    repository = BootstrapSelectionSkipRepository()
+    repository.runtime_states[repository.config.model_key] = _runtime_state(
+        repository.config.model_key,
+        backoff_until="2026-06-01T12:00:00+00:00",
+        last_run_status="failed",
+        consecutive_failures=1,
+    )
+
+    run_refresh_cycle(repository, mode="auto", scope="bootstrap")
+
+    captured = capsys.readouterr()
+    if should_select:
+        assert len(repository.started_runs) == 1
+        assert "reason=pending_bootstrap" in captured.out
+        assert "stage=bootstrap candidates=1 selected=1" in captured.out
+    else:
+        assert repository.started_runs == []
+        assert "reason=recent_failure_backoff" in captured.out
+        assert "stage=bootstrap candidates=0 selected=0" in captured.out
 
 
 class MultiWindowRepository(StubRepository):
@@ -3661,3 +3704,230 @@ def test_ensure_control_plane_creates_catalog_only_when_missing(catalog_exists: 
 
     created = any("CREATE CATALOG" in sql for sql in warehouse.executed)
     assert created is not catalog_exists
+
+
+def test_show_pattern_literal_escapes_sql_wildcards_without_regex_backslashes() -> None:
+    from model_landscape.services.control_plane import _show_pattern_literal
+
+    assert _show_pattern_literal("model_observability") == "model_observability"
+    assert _show_pattern_literal("my-catalog") == "my-catalog"
+    assert _show_pattern_literal("my.table") == "my.table"
+    assert _show_pattern_literal("a'b") == "a''b"
+    assert _show_pattern_literal("a*b|c") == r"a\*b\|c"
+    assert _show_pattern_literal(r"a\b") == r"a\\b"
+    for bad in ("", "line1\nline2", "null\x00byte"):
+        with pytest.raises(ValueError, match="Invalid SHOW LIKE pattern"):
+            _show_pattern_literal(bad)
+
+
+def test_ensure_control_plane_quotes_hyphenated_catalog_and_schema() -> None:
+    class _MissingHyphenatedWarehouse(FakeWarehouse):
+        def query(self, sql: str, cache: bool = False) -> pd.DataFrame:
+            if sql.startswith(("SHOW CATALOGS", "SHOW SCHEMAS", "SHOW TABLES")):
+                self.queries.append(sql)
+                return pd.DataFrame()
+            return super().query(sql, cache=cache)
+
+    warehouse = _MissingHyphenatedWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("prod-ml-catalog", "model-obs")
+    )
+
+    repository.ensure_control_plane(create_catalog=True)
+
+    assert "SHOW CATALOGS LIKE 'prod-ml-catalog'" in warehouse.queries
+    assert "CREATE CATALOG IF NOT EXISTS `prod-ml-catalog`" in warehouse.executed
+    assert "SHOW SCHEMAS IN `prod-ml-catalog` LIKE 'model-obs'" in warehouse.queries
+    assert "CREATE SCHEMA IF NOT EXISTS `prod-ml-catalog`.`model-obs`" in warehouse.executed
+    assert any(
+        sql == "SHOW TABLES IN `prod-ml-catalog`.`model-obs` LIKE 'monitor_configs'"
+        for sql in warehouse.queries
+    )
+    assert any(
+        "CREATE TABLE IF NOT EXISTS `prod-ml-catalog`.`model-obs`.monitor_configs" in sql
+        for sql in warehouse.executed
+    )
+
+
+def test_monitor_config_and_repository_reject_invalid_source_and_labels_tables() -> None:
+    contract = InferenceContract(timestamp_col="event_ts", prediction_col="prediction")
+    with pytest.raises(ValueError, match="Invalid SQL"):
+        MonitorConfig(
+            model_key="bad_source",
+            display_name="Bad Source",
+            source_table="main.demo.inference; DROP TABLE x --",
+            contract=contract,
+        )
+    with pytest.raises(ValueError, match="Invalid SQL"):
+        MonitorConfig(
+            model_key="bad_labels",
+            display_name="Bad Labels",
+            source_table="main.demo.inference",
+            labels_table="main.demo.labels; DROP TABLE x --",
+            contract=contract,
+        )
+
+    warehouse = FakeWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+    forged_source = type(
+        "ForgedConfig",
+        (),
+        {
+            "source_table": "main.demo.inference; DROP TABLE x --",
+            "labels_table": None,
+            "labels_order_col": None,
+            "contract": contract,
+        },
+    )()
+    with pytest.raises(ValueError, match="Invalid SQL"):
+        repository.upsert_monitor_config(forged_source)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid SQL"):
+        repository.get_label_watermark(forged_source)  # type: ignore[arg-type]
+
+    forged_labels = type(
+        "ForgedLabelsConfig",
+        (),
+        {
+            "source_table": "main.demo.inference",
+            "labels_table": "main.demo.labels; DROP TABLE x --",
+            "labels_order_col": "label_ts",
+            "contract": contract,
+        },
+    )()
+    with pytest.raises(ValueError, match="Invalid SQL"):
+        repository.upsert_monitor_config(forged_labels)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid SQL"):
+        repository.get_label_watermark(forged_labels)  # type: ignore[arg-type]
+
+    empty_source = MonitorConfig(
+        model_key="empty_source",
+        display_name="Empty Source",
+        source_table="",
+        contract=contract,
+    )
+    with pytest.raises(ValueError, match="Invalid SQL"):
+        repository.upsert_monitor_config(empty_source)
+    with pytest.raises(ValueError, match="Invalid SQL"):
+        repository.validate_monitor_source(empty_source)
+    with pytest.raises(ValueError, match="Invalid SQL"):
+        repository.get_label_watermark(empty_source)
+
+
+def test_validate_monitor_source_always_runs_zero_row_select_on_source_and_labels() -> None:
+    warehouse = FakeWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+
+    repository.validate_monitor_source(
+        _monitor_config(
+            with_external_labels=True,
+            model_id_value="m1",
+            labels_order_col="label_timestamp",
+        )
+    )
+
+    assert any("FROM catalog.schema.inference_logs WHERE 1=0" in sql for sql in warehouse.queries)
+    assert any("FROM catalog.schema.labels WHERE 1=0" in sql for sql in warehouse.queries)
+
+
+def test_real_warehouse_describe_table_and_control_plane_handle_hyphenated_tables() -> None:
+    from model_landscape.services.warehouse import WarehouseConnection
+
+    executed_queries: list[str] = []
+
+    class _StubWarehouse(WarehouseConnection):
+        def __init__(self) -> None:
+            self._conn = None
+            self._cache = {}
+            self._init_runtime_state()
+
+        def query(self, sql: str, cache: bool = False) -> pd.DataFrame:
+            del cache
+            executed_queries.append(sql)
+            if sql.startswith("DESCRIBE TABLE"):
+                return pd.DataFrame(
+                    [
+                        {"col_name": "event_ts", "data_type": "timestamp"},
+                        {"col_name": "prediction", "data_type": "double"},
+                        {"col_name": "entity_id", "data_type": "string"},
+                        {"col_name": "label", "data_type": "int"},
+                        {"col_name": "label_ts", "data_type": "timestamp"},
+                        {"col_name": "amount", "data_type": "double"},
+                        {"col_name": "source_run_id", "data_type": "string"},
+                    ]
+                )
+            return pd.DataFrame()
+
+        def query_params(self, sql: str, params: tuple) -> pd.DataFrame:
+            del params
+            executed_queries.append(sql)
+            return pd.DataFrame()
+
+        def execute(self, sql: str) -> None:
+            executed_queries.append(sql)
+
+        def execute_params(self, sql: str, params: tuple) -> None:
+            del params
+            executed_queries.append(sql)
+
+    warehouse = _StubWarehouse()
+    table_names = TableNames("prod-ml-catalog", "model-obs")
+    repository = ControlPlaneRepository(warehouse=warehouse, table_names=table_names)
+
+    # Control-plane describe/migration/copy must work through real WarehouseConnection.describe_table.
+    cp_cols = repository._get_table_columns(table_names.monitor_configs, cache=False)
+    assert "source_run_id" in cp_cols
+    assert "DESCRIBE TABLE `prod-ml-catalog`.`model-obs`.monitor_configs" in executed_queries
+
+    repository._copy_generation_rows(
+        table_names.drift_metrics,
+        model_key="m1",
+        from_generation_id="gen-1",
+        to_generation_id="gen-2",
+    )
+    assert "DESCRIBE TABLE `prod-ml-catalog`.`model-obs`.drift_metrics" in executed_queries
+
+    # Hyphenated source & labels tables must be quoted in all read/profile queries.
+    config = MonitorConfig(
+        model_key="hyphen_model",
+        display_name="Hyphen Model",
+        source_table="prod-cat.ml-schema.inference-logs",
+        labels_table="prod-cat.ml-schema.ext-labels",
+        labels_join_col="entity_id",
+        labels_order_col="label_ts",
+        contract=InferenceContract(
+            timestamp_col="event_ts",
+            prediction_col="prediction",
+            entity_id_col="entity_id",
+            label_col="label",
+            feature_columns=("amount",),
+        ),
+    )
+    repository.scan_source_table(config.source_table)
+    repository.sample_bounded_rows(config.source_table, ["amount"])
+    repository.sample_distinct_values(config.source_table, "entity_id")
+    repository.profile_labels_mapping(
+        source_table=config.source_table,
+        source_join_col="entity_id",
+        labels_table=config.labels_table or "",
+        labels_join_col="entity_id",
+        label_col="label",
+        labels_order_col="label_ts",
+    )
+    repository.load_monitor_frame(config)
+    repository.get_source_daily_label_metric_rows(config)
+    repository.get_source_daily_quality_profile_rows(
+        config, class_basis="actual", class_value="positive"
+    )
+    repository.get_source_profile(config)
+    repository.get_source_date_range(config)
+
+    quoted_source = "`prod-cat`.`ml-schema`.`inference-logs`"
+    quoted_labels = "`prod-cat`.`ml-schema`.`ext-labels`"
+    assert f"DESCRIBE TABLE {quoted_source}" in executed_queries
+    assert f"DESCRIBE TABLE {quoted_labels}" in executed_queries
+    assert all("prod-cat.ml-schema.inference-logs" not in sql for sql in executed_queries)
+    assert all("prod-cat.ml-schema.ext-labels" not in sql for sql in executed_queries)

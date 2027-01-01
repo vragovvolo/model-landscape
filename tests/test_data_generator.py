@@ -49,7 +49,8 @@ class TestReproducibility:
 
 class TestTrainingSet:
     @pytest.fixture(scope="class")
-    def train_df(self) -> pd.DataFrame:
+    @classmethod
+    def train_df(cls) -> pd.DataFrame:
         return generate_fraud_training_set(n=20_000, seed=42)
 
     def test_required_columns(self, train_df: pd.DataFrame) -> None:
@@ -98,7 +99,8 @@ class TestTrainingSet:
 
 class TestFraudInference:
     @pytest.fixture(scope="class")
-    def fraud_df(self) -> pd.DataFrame:
+    @classmethod
+    def fraud_df(cls) -> pd.DataFrame:
         return generate_fraud_inference(n_days=60, rows_per_day=500, seed=42)
 
     def test_shape(self, fraud_df: pd.DataFrame) -> None:
@@ -185,11 +187,13 @@ class TestFraudPSICalibration:
     """Verify that drift magnitudes produce PSI values that cross thresholds at the right times."""
 
     @pytest.fixture(scope="class")
-    def fraud_df(self) -> pd.DataFrame:
+    @classmethod
+    def fraud_df(cls) -> pd.DataFrame:
         return generate_fraud_inference(n_days=60, rows_per_day=500, seed=42)
 
     @pytest.fixture(scope="class")
-    def daily_data(self, fraud_df: pd.DataFrame) -> dict[int, pd.DataFrame]:
+    @classmethod
+    def daily_data(cls, fraud_df: pd.DataFrame) -> dict[int, pd.DataFrame]:
         fraud_df = fraud_df.copy()
         fraud_df["day_idx"] = (
             pd.to_datetime(fraud_df["event_ts"]).dt.date
@@ -250,7 +254,8 @@ class TestFraudPSICalibration:
 
 class TestMaintenanceInference:
     @pytest.fixture(scope="class")
-    def maint_df(self) -> pd.DataFrame:
+    @classmethod
+    def maint_df(cls) -> pd.DataFrame:
         return generate_maintenance_inference(n_days=90, rows_per_day=280, seed=137)
 
     def test_shape(self, maint_df: pd.DataFrame) -> None:
@@ -317,11 +322,13 @@ class TestMaintenanceInference:
 
 class TestMaintenancePSICalibration:
     @pytest.fixture(scope="class")
-    def maint_df(self) -> pd.DataFrame:
+    @classmethod
+    def maint_df(cls) -> pd.DataFrame:
         return generate_maintenance_inference(n_days=90, rows_per_day=280, seed=137)
 
     @pytest.fixture(scope="class")
-    def daily_data(self, maint_df: pd.DataFrame) -> dict[int, pd.DataFrame]:
+    @classmethod
+    def daily_data(cls, maint_df: pd.DataFrame) -> dict[int, pd.DataFrame]:
         maint_df = maint_df.copy()
         start = pd.to_datetime(maint_df["event_ts"]).dt.date.min()
         maint_df["day_idx"] = (pd.to_datetime(maint_df["event_ts"]).dt.date - start).apply(

@@ -2,15 +2,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from model_landscape.services.sql_utils import quote_table, validate_single_identifier
+
 
 @dataclass(frozen=True)
 class TableNames:
     catalog: str
     schema: str
 
+    def __post_init__(self) -> None:
+        catalog = validate_single_identifier(self.catalog)
+        schema = validate_single_identifier(self.schema)
+        object.__setattr__(self, "catalog", catalog)
+        object.__setattr__(self, "schema", schema)
+
+    @property
+    def catalog_sql(self) -> str:
+        return quote_table(self.catalog)
+
     @property
     def namespace(self) -> str:
-        return f"{self.catalog}.{self.schema}"
+        return quote_table(f"{self.catalog}.{self.schema}")
 
     @property
     def monitor_configs(self) -> str:

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import Callable
 from datetime import UTC
 from typing import Any
@@ -47,7 +46,9 @@ from model_landscape.services.sql_utils import (
     array_literal,
     parse_string_array,
     quote_column,
+    quote_table,
     validate_identifier,
+    validate_single_identifier,
 )
 from model_landscape.services.table_names import TableNames
 from model_landscape.services.warehouse import WarehouseConnection, get_warehouse
@@ -255,7 +256,37 @@ def _is_field_already_exists_error(error: Exception) -> bool:
 
 
 def _show_pattern_literal(value: str) -> str:
-    return re.escape(value).replace("'", "''")
+    text = str(value or "")
+    if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"Invalid SHOW LIKE pattern value: {value!r}")
+    escaped = text.replace("\\", "\\\\").replace("'", "''")
+    return escaped.replace("*", "\\*").replace("|", "\\|")
+
+
+def _mapped_source_columns(config: MonitorConfig) -> list[str]:
+    candidates: list[str] = [
+        config.contract.timestamp_col,
+        config.contract.prediction_col,
+    ]
+    for optional_col in (
+        config.contract.model_id_col,
+        config.contract.model_version_col,
+        config.contract.prediction_score_col,
+        config.contract.entity_id_col,
+    ):
+        if optional_col:
+            candidates.append(optional_col)
+    if config.contract.label_col and not config.labels_table:
+        candidates.append(config.contract.label_col)
+    candidates.extend(config.contract.feature_columns)
+    candidates.extend(config.contract.slice_columns)
+    candidates.extend(config.contract.categorical_columns)
+    seen: list[str] = []
+    for column in candidates:
+        cleaned = validate_single_identifier(column)
+        if cleaned not in seen:
+            seen.append(cleaned)
+    return seen
 
 
 def _resolve_source_labels_join_col(
@@ -266,10 +297,10 @@ def _resolve_source_labels_join_col(
     normalized_columns = {str(column).strip() for column in source_columns if str(column).strip()}
     shared_join_col = _as_text(labels_join_col).strip()
     if shared_join_col and shared_join_col in normalized_columns:
-        return validate_identifier(shared_join_col)
+        return validate_single_identifier(shared_join_col)
     entity_join_col = _as_text(entity_id_col).strip()
     if entity_join_col and entity_join_col in normalized_columns:
-        return validate_identifier(entity_join_col)
+        return validate_single_identifier(entity_join_col)
     return None
 
 
@@ -347,7 +378,7 @@ class ControlPlaneRepository:
         if create_catalog and not self._catalog_exists():
             # A full metastore rejects even CREATE CATALOG IF NOT EXISTS, so
             # only issue it when the catalog is missing.
-            self._warehouse.execute(f"CREATE CATALOG IF NOT EXISTS {self._table_names.catalog}")
+            self._warehouse.execute(f"CREATE CATALOG IF NOT EXISTS {self._table_names.catalog_sql}")
         self._ensure_schema_exists()
         for table_name, statement in self._ddl_statements().items():
             self._ensure_table_exists(table_name, statement)
@@ -396,7 +427,7 @@ class ControlPlaneRepository:
         schema_name = _show_pattern_literal(self._table_names.schema)
         try:
             schemas = self._warehouse.query(
-                f"SHOW SCHEMAS IN {self._table_names.catalog} LIKE '{schema_name}'"
+                f"SHOW SCHEMAS IN {self._table_names.catalog_sql} LIKE '{schema_name}'"
             )
         except Exception as error:
             if _is_not_found_error(error):
@@ -405,7 +436,8 @@ class ControlPlaneRepository:
         return not schemas.empty
 
     def _table_exists(self, table_name: str) -> bool:
-        table_basename = _show_pattern_literal(table_name.rsplit(".", 1)[-1])
+        raw_basename = table_name.rsplit(".", 1)[-1].strip("`")
+        table_basename = _show_pattern_literal(validate_single_identifier(raw_basename))
         try:
             tables = self._warehouse.query(
                 f"SHOW TABLES IN {self._table_names.namespace} LIKE '{table_basename}'"
@@ -437,12 +469,20 @@ class ControlPlaneRepository:
                 return
             raise
 
+    def _unquoted_control_plane_table(self, table_name: str) -> str:
+        prefix = f"{self._table_names.namespace}."
+        if table_name.startswith(prefix):
+            leaf = table_name[len(prefix) :]
+            return f"{self._table_names.catalog}.{self._table_names.schema}.{leaf}"
+        return table_name
+
     def _describe_table(self, table_name: str, *, cache: bool = True) -> pd.DataFrame:
+        resolved = self._unquoted_control_plane_table(table_name)
         describe = self._warehouse.describe_table
         try:
-            return describe(table_name, cache=cache)
+            return describe(resolved, cache=cache)
         except TypeError:
-            return describe(table_name)
+            return describe(resolved)
 
     def _describe_source_table(self, table_name: str) -> pd.DataFrame:
         describe = self._source_warehouse.describe_table
@@ -460,11 +500,12 @@ class ControlPlaneRepository:
         }
 
     def _get_table_columns(self, table_name: str, *, cache: bool = True) -> list[str]:
+        resolved = self._unquoted_control_plane_table(table_name)
         get_columns = self._warehouse.get_columns
         try:
-            return [str(value) for value in get_columns(table_name, cache=cache)]
+            return [str(value) for value in get_columns(resolved, cache=cache)]
         except TypeError:
-            return [str(value) for value in get_columns(table_name)]
+            return [str(value) for value in get_columns(resolved)]
 
     def _ensure_table_columns(self, table_name: str, migration_columns: dict[str, str]) -> None:
         try:
@@ -721,11 +762,11 @@ class ControlPlaneRepository:
     def scan_source_table(
         self, table_name: str, preview_rows: int = 5
     ) -> tuple[list[str], pd.DataFrame, pd.DataFrame]:
-        validate_identifier(table_name)
+        table_sql = quote_table(table_name)
         preview_rows = max(1, min(preview_rows, 20))
         schema = self._describe_source_table(table_name)
         columns = [str(value) for value in schema.get("col_name", pd.Series(dtype=str)).tolist()]
-        preview = self._source_warehouse.query(f"SELECT * FROM {table_name} LIMIT {preview_rows}")
+        preview = self._source_warehouse.query(f"SELECT * FROM {table_sql} LIMIT {preview_rows}")
         return columns, preview, schema
 
     def sample_bounded_rows(
@@ -735,9 +776,9 @@ class ControlPlaneRepository:
         *,
         max_total_rows: int = 2000,
     ) -> pd.DataFrame:
-        validate_identifier(table_name)
+        table_sql = quote_table(table_name)
         selected_columns = [
-            validate_identifier(str(column).strip())
+            validate_single_identifier(str(column).strip())
             for column in dict.fromkeys(columns)
             if str(column).strip()
         ]
@@ -750,7 +791,7 @@ class ControlPlaneRepository:
         return self._source_warehouse.query(
             f"""
             SELECT {projection_sql}
-            FROM {table_name}
+            FROM {table_sql}
             ORDER BY xxhash64({hash_order_terms})
             LIMIT {int(max_total_rows)}
             """
@@ -759,13 +800,13 @@ class ControlPlaneRepository:
     def sample_distinct_values(
         self, table_name: str, column_name: str, limit: int = 20
     ) -> list[str]:
-        validate_identifier(table_name)
-        column_name = validate_identifier(column_name)
+        table_sql = quote_table(table_name)
+        column_name = validate_single_identifier(column_name)
         limit = max(1, min(limit, 50))
         frame = self._source_warehouse.query(
             f"""
             SELECT DISTINCT {quote_column(column_name)} AS sampled_value
-            FROM {table_name}
+            FROM {table_sql}
             WHERE {quote_column(column_name)} IS NOT NULL
             LIMIT {limit}
             """
@@ -822,19 +863,19 @@ class ControlPlaneRepository:
         label_col: str,
         labels_order_col: str | None = None,
     ) -> dict[str, Any]:
-        validate_identifier(source_table)
-        validate_identifier(labels_table)
-        source_join_col = validate_identifier(source_join_col)
-        labels_join_col = validate_identifier(labels_join_col)
-        label_col = validate_identifier(label_col)
-        order_col = validate_identifier(labels_order_col) if labels_order_col else None
+        source_table_sql = quote_table(source_table)
+        labels_table_sql = quote_table(labels_table)
+        source_join_col = validate_single_identifier(source_join_col)
+        labels_join_col = validate_single_identifier(labels_join_col)
+        label_col = validate_single_identifier(label_col)
+        order_col = validate_single_identifier(labels_order_col) if labels_order_col else None
 
         duplicate_keys = self._source_warehouse.query(
             f"""
             SELECT COUNT(*) AS duplicate_key_count
             FROM (
                 SELECT {quote_column(labels_join_col)}
-                FROM {labels_table}
+                FROM {labels_table_sql}
                 GROUP BY {quote_column(labels_join_col)}
                 HAVING COUNT(*) > 1
             ) duplicate_keys
@@ -850,10 +891,10 @@ class ControlPlaneRepository:
                 COUNT(*) AS inference_rows,
                 SUM(CASE WHEN l.{quote_column(labels_join_col)} IS NOT NULL THEN 1 ELSE 0 END) AS matched_rows,
                 SUM(CASE WHEN l.{quote_column(labels_join_col)} IS NULL THEN 1 ELSE 0 END) AS unmatched_rows
-            FROM {source_table} s
+            FROM {source_table_sql} s
             LEFT JOIN (
                 SELECT DISTINCT {quote_column(labels_join_col)}
-                FROM {labels_table}
+                FROM {labels_table_sql}
                 WHERE {quote_column(labels_join_col)} IS NOT NULL
             ) l
                 ON s.{quote_column(source_join_col)} = l.{quote_column(labels_join_col)}
@@ -870,7 +911,7 @@ class ControlPlaneRepository:
         label_values_frame = self._source_warehouse.query(
             f"""
             SELECT DISTINCT CAST({quote_column(label_col)} AS STRING) AS label_value
-            FROM {labels_table}
+            FROM {labels_table_sql}
             WHERE {quote_column(label_col)} IS NOT NULL
             LIMIT 10
             """
@@ -899,6 +940,9 @@ class ControlPlaneRepository:
         }
 
     def upsert_monitor_config(self, config: MonitorConfig) -> None:
+        quote_table(config.source_table)
+        if config.labels_table:
+            quote_table(config.labels_table)
         now = pd.Timestamp.utcnow().isoformat()
         feature_columns = array_literal(list(config.contract.feature_columns))
         slice_columns = array_literal(list(config.contract.slice_columns))
@@ -1396,18 +1440,26 @@ class ControlPlaneRepository:
         return state
 
     def validate_monitor_source(self, config: MonitorConfig) -> None:
-        validate_identifier(config.source_table)
+        source_table_sql = quote_table(config.source_table)
         if config.model_version_value and not config.contract.model_version_col:
             raise ValueError("Model Version Value requires a mapped Model Version Column.")
 
         if config.model_id_value and not config.contract.model_id_col:
             raise ValueError("Monitored Model ID Value requires a mapped Model ID Column.")
 
+        # Always execute a zero-row SELECT as the signed-in user so saving a
+        # monitor never bypasses OBO SELECT permissions (even when model_id_col
+        # is None or model_id_value is already set).
+        source_projection = ", ".join(quote_column(col) for col in _mapped_source_columns(config))
+        self._source_warehouse.query(
+            f"SELECT {source_projection} FROM {source_table_sql} WHERE 1=0"
+        )
+
         if config.contract.model_id_col and not config.model_id_value:
             distinct_models = self._source_warehouse.query(
                 f"""
-                SELECT COUNT(DISTINCT {quote_column(validate_identifier(config.contract.model_id_col))}) AS distinct_model_ids
-                FROM {config.source_table}
+                SELECT COUNT(DISTINCT {quote_column(validate_single_identifier(config.contract.model_id_col))}) AS distinct_model_ids
+                FROM {source_table_sql}
                 """
             )
             distinct_count = (
@@ -1423,6 +1475,7 @@ class ControlPlaneRepository:
         if not config.labels_table:
             return
 
+        labels_table_sql = quote_table(config.labels_table)
         source_columns = self._source_warehouse.get_columns(config.source_table)
         source_join_col = _resolve_source_labels_join_col(
             source_columns,
@@ -1447,6 +1500,17 @@ class ControlPlaneRepository:
         if missing:
             raise ValueError(f"External labels table is missing required columns: {missing}")
 
+        label_select_cols: list[str] = []
+        for col in (config.labels_join_col, config.contract.label_col, config.labels_order_col):
+            if col:
+                cleaned = validate_single_identifier(col)
+                if cleaned not in label_select_cols:
+                    label_select_cols.append(cleaned)
+        labels_projection = ", ".join(quote_column(col) for col in label_select_cols)
+        self._source_warehouse.query(
+            f"SELECT {labels_projection} FROM {labels_table_sql} WHERE 1=0"
+        )
+
         if config.labels_order_col:
             return
 
@@ -1454,9 +1518,9 @@ class ControlPlaneRepository:
             f"""
             SELECT COUNT(*) AS duplicate_key_count
             FROM (
-                SELECT {quote_column(validate_identifier(config.labels_join_col))}
-                FROM {config.labels_table}
-                GROUP BY {quote_column(validate_identifier(config.labels_join_col))}
+                SELECT {quote_column(validate_single_identifier(config.labels_join_col))}
+                FROM {labels_table_sql}
+                GROUP BY {quote_column(validate_single_identifier(config.labels_join_col))}
                 HAVING COUNT(*) > 1
             ) duplicate_keys
             """
@@ -1480,7 +1544,8 @@ class ControlPlaneRepository:
         max_total_rows: int | None = None,
     ) -> pd.DataFrame:
         self.validate_monitor_source(config)
-        ts_col = validate_identifier(config.contract.timestamp_col)
+        source_table_sql = quote_table(config.source_table)
+        ts_col = validate_single_identifier(config.contract.timestamp_col)
 
         select_columns = [
             config.contract.timestamp_col,
@@ -1532,12 +1597,12 @@ class ControlPlaneRepository:
             and source_join_col
             and config.labels_join_col
         ):
-            validate_identifier(config.labels_table)
-            label_col = validate_identifier(config.contract.label_col)
-            join_col = validate_identifier(config.labels_join_col)
+            labels_table_sql = quote_table(config.labels_table)
+            label_col = validate_single_identifier(config.contract.label_col)
+            join_col = validate_single_identifier(config.labels_join_col)
             label_projection = f", l.{quote_column(label_col)} AS {quote_column(label_col)}"
             if config.labels_order_col:
-                order_col = validate_identifier(config.labels_order_col)
+                order_col = validate_single_identifier(config.labels_order_col)
                 join_source = f"""
                     (
                         SELECT {quote_column(join_col)}, {quote_column(label_col)}
@@ -1549,13 +1614,13 @@ class ControlPlaneRepository:
                                     PARTITION BY {quote_column(join_col)}
                                     ORDER BY {quote_column(order_col)} DESC
                                 ) AS {quote_column("model_landscape_label_rank")}
-                            FROM {config.labels_table}
+                            FROM {labels_table_sql}
                         ) ranked_labels
                         WHERE {quote_column("model_landscape_label_rank")} = 1
                     ) l
                 """
             else:
-                join_source = f"{config.labels_table} l"
+                join_source = f"{labels_table_sql} l"
             join_sql = (
                 f" LEFT JOIN {join_source}"
                 f" ON s.{quote_column(source_join_col)}"
@@ -1567,7 +1632,7 @@ class ControlPlaneRepository:
         )
         where_sql = f" WHERE {' AND '.join(filters)}" if filters else ""
 
-        source_from_sql = f"{config.source_table} s"
+        source_from_sql = f"{source_table_sql} s"
         if (sample_rows_per_day and sample_rows_per_day > 0) or (
             max_total_rows and max_total_rows > 0
         ):
@@ -1613,7 +1678,7 @@ class ControlPlaneRepository:
                                     PARTITION BY CAST({quote_column(ts_col)} AS DATE)
                                     ORDER BY xxhash64({hash_order_terms})
                                 ) AS {quote_column("model_landscape_sample_rank")}
-                            FROM {config.source_table}
+                            FROM {source_table_sql}
                             {sample_where_sql}
                         ) sampled_source
                         {sample_where_limit_sql}
@@ -1629,7 +1694,7 @@ class ControlPlaneRepository:
                 source_from_sql = f"""
                     (
                         SELECT {sample_columns}
-                        FROM {config.source_table}
+                        FROM {source_table_sql}
                         {sample_where_sql}
                         {total_limit_sql}
                     ) s
@@ -1666,13 +1731,14 @@ class ControlPlaneRepository:
         if not config.contract.label_col:
             return []
 
-        ts_col = quote_column(validate_identifier(config.contract.timestamp_col))
-        prediction_expr = f"s.{quote_column(validate_identifier(config.contract.prediction_col))}"
+        source_table_sql = quote_table(config.source_table)
+        ts_col = quote_column(validate_single_identifier(config.contract.timestamp_col))
+        prediction_expr = (
+            f"s.{quote_column(validate_single_identifier(config.contract.prediction_col))}"
+        )
         score_expr = None
         if config.contract.prediction_score_col:
-            score_expr = (
-                f"s.{quote_column(validate_identifier(config.contract.prediction_score_col))}"
-            )
+            score_expr = f"s.{quote_column(validate_single_identifier(config.contract.prediction_score_col))}"
 
         label_expr = None
         join_sql = ""
@@ -1690,12 +1756,12 @@ class ControlPlaneRepository:
             and source_join_col
             and config.labels_join_col
         ):
-            validate_identifier(config.labels_table)
-            label_col = validate_identifier(config.contract.label_col)
-            join_col = validate_identifier(config.labels_join_col)
+            labels_table_sql = quote_table(config.labels_table)
+            label_col = validate_single_identifier(config.contract.label_col)
+            join_col = validate_single_identifier(config.labels_join_col)
             label_expr = f"l.{quote_column(label_col)}"
             if config.labels_order_col:
-                order_col = validate_identifier(config.labels_order_col)
+                order_col = validate_single_identifier(config.labels_order_col)
                 join_source = f"""
                     (
                         SELECT {quote_column(join_col)}, {quote_column(label_col)}
@@ -1707,20 +1773,20 @@ class ControlPlaneRepository:
                                     PARTITION BY {quote_column(join_col)}
                                     ORDER BY {quote_column(order_col)} DESC
                                 ) AS {quote_column("model_landscape_label_rank")}
-                            FROM {config.labels_table}
+                            FROM {labels_table_sql}
                         ) ranked_labels
                         WHERE {quote_column("model_landscape_label_rank")} = 1
                     ) l
                 """
             else:
-                join_source = f"{config.labels_table} l"
+                join_source = f"{labels_table_sql} l"
             join_sql = (
                 f" LEFT JOIN {join_source}"
                 f" ON s.{quote_column(source_join_col)}"
                 f" = l.{quote_column(join_col)}"
             )
         elif config.contract.label_col:
-            label_expr = f"s.{quote_column(validate_identifier(config.contract.label_col))}"
+            label_expr = f"s.{quote_column(validate_single_identifier(config.contract.label_col))}"
 
         if not label_expr:
             return []
@@ -1740,7 +1806,7 @@ class ControlPlaneRepository:
                     CAST(s.{ts_col} AS DATE) AS profile_date,
                     {pred_binary_expr} AS pred_binary,
                     {label_binary_expr} AS label_binary
-                FROM {config.source_table} s
+                FROM {source_table_sql} s
                 {join_sql}
                 {where_sql}
             )
@@ -1812,13 +1878,14 @@ class ControlPlaneRepository:
         if not config.contract.label_col:
             return []
 
-        ts_col = quote_column(validate_identifier(config.contract.timestamp_col))
-        prediction_expr = f"s.{quote_column(validate_identifier(config.contract.prediction_col))}"
+        source_table_sql = quote_table(config.source_table)
+        ts_col = quote_column(validate_single_identifier(config.contract.timestamp_col))
+        prediction_expr = (
+            f"s.{quote_column(validate_single_identifier(config.contract.prediction_col))}"
+        )
         score_expr = None
         if config.contract.prediction_score_col:
-            score_expr = (
-                f"s.{quote_column(validate_identifier(config.contract.prediction_score_col))}"
-            )
+            score_expr = f"s.{quote_column(validate_single_identifier(config.contract.prediction_score_col))}"
 
         label_expr = None
         join_sql = ""
@@ -1836,12 +1903,12 @@ class ControlPlaneRepository:
             and source_join_col
             and config.labels_join_col
         ):
-            validate_identifier(config.labels_table)
-            label_col = validate_identifier(config.contract.label_col)
-            join_col = validate_identifier(config.labels_join_col)
+            labels_table_sql = quote_table(config.labels_table)
+            label_col = validate_single_identifier(config.contract.label_col)
+            join_col = validate_single_identifier(config.labels_join_col)
             label_expr = f"l.{quote_column(label_col)}"
             if config.labels_order_col:
-                order_col = validate_identifier(config.labels_order_col)
+                order_col = validate_single_identifier(config.labels_order_col)
                 join_source = f"""
                     (
                         SELECT {quote_column(join_col)}, {quote_column(label_col)}
@@ -1853,20 +1920,20 @@ class ControlPlaneRepository:
                                     PARTITION BY {quote_column(join_col)}
                                     ORDER BY {quote_column(order_col)} DESC
                                 ) AS {quote_column("model_landscape_label_rank")}
-                            FROM {config.labels_table}
+                            FROM {labels_table_sql}
                         ) ranked_labels
                         WHERE {quote_column("model_landscape_label_rank")} = 1
                     ) l
                 """
             else:
-                join_source = f"{config.labels_table} l"
+                join_source = f"{labels_table_sql} l"
             join_sql = (
                 f" LEFT JOIN {join_source}"
                 f" ON s.{quote_column(source_join_col)}"
                 f" = l.{quote_column(join_col)}"
             )
         elif config.contract.label_col:
-            label_expr = f"s.{quote_column(validate_identifier(config.contract.label_col))}"
+            label_expr = f"s.{quote_column(validate_single_identifier(config.contract.label_col))}"
 
         if not label_expr:
             return []
@@ -1909,7 +1976,7 @@ class ControlPlaneRepository:
                     {pred_binary_expr} AS pred_binary,
                     {label_binary_expr} AS label_binary
                     {feature_projection}
-                FROM {config.source_table} s
+                FROM {source_table_sql} s
                 {join_sql}
                 {where_sql}
             )
@@ -1962,12 +2029,13 @@ class ControlPlaneRepository:
         end_date: str | None = None,
     ) -> dict[str, Any]:
         self.validate_monitor_source(config)
+        source_table_sql = quote_table(config.source_table)
         filters, params = self._source_filters(
             config, start_date=start_date, end_date=end_date, alias="s"
         )
         where_sql = f" WHERE {' AND '.join(filters)}" if filters else ""
-        ts_col = quote_column(validate_identifier(config.contract.timestamp_col))
-        prediction_col = quote_column(validate_identifier(config.contract.prediction_col))
+        ts_col = quote_column(validate_single_identifier(config.contract.timestamp_col))
+        prediction_col = quote_column(validate_single_identifier(config.contract.prediction_col))
         label_count_sql = "0 AS label_row_count"
         join_sql = ""
         if config.labels_table and config.contract.label_col:
@@ -1978,12 +2046,12 @@ class ControlPlaneRepository:
                 config.labels_join_col,
             )
             if source_join_col and config.labels_join_col:
-                validate_identifier(config.labels_table)
-                label_col = validate_identifier(config.contract.label_col)
-                join_col = validate_identifier(config.labels_join_col)
+                labels_table_sql = quote_table(config.labels_table)
+                label_col = validate_single_identifier(config.contract.label_col)
+                join_col = validate_single_identifier(config.labels_join_col)
                 label_expr = f"l.{quote_column(label_col)}"
                 if config.labels_order_col:
-                    order_col = validate_identifier(config.labels_order_col)
+                    order_col = validate_single_identifier(config.labels_order_col)
                     join_source = f"""
                         (
                             SELECT {quote_column(join_col)}, {quote_column(label_col)}
@@ -1995,13 +2063,13 @@ class ControlPlaneRepository:
                                         PARTITION BY {quote_column(join_col)}
                                         ORDER BY {quote_column(order_col)} DESC
                                     ) AS {quote_column("model_landscape_label_rank")}
-                                FROM {config.labels_table}
+                                FROM {labels_table_sql}
                             ) ranked_labels
                             WHERE {quote_column("model_landscape_label_rank")} = 1
                         ) l
                     """
                 else:
-                    join_source = f"{config.labels_table} l"
+                    join_source = f"{labels_table_sql} l"
                 join_sql = (
                     f" LEFT JOIN {join_source}"
                     f" ON s.{quote_column(source_join_col)}"
@@ -2012,7 +2080,7 @@ class ControlPlaneRepository:
                 )
         elif config.contract.label_col:
             label_count_sql = (
-                f"SUM(CASE WHEN s.{quote_column(validate_identifier(config.contract.label_col))} IS NOT NULL THEN 1 ELSE 0 END) "
+                f"SUM(CASE WHEN s.{quote_column(validate_single_identifier(config.contract.label_col))} IS NOT NULL THEN 1 ELSE 0 END) "
                 "AS label_row_count"
             )
 
@@ -2026,7 +2094,7 @@ class ControlPlaneRepository:
                 AVG(CAST(s.{prediction_col} AS DOUBLE)) AS prediction_mean,
                 STDDEV_SAMP(CAST(s.{prediction_col} AS DOUBLE)) AS prediction_std,
                 {label_count_sql}
-            FROM {config.source_table} s
+            FROM {source_table_sql} s
             {join_sql}
             {where_sql}
             """,
@@ -2042,7 +2110,7 @@ class ControlPlaneRepository:
                 AVG(CAST(s.{prediction_col} AS DOUBLE)) AS prediction_mean,
                 STDDEV_SAMP(CAST(s.{prediction_col} AS DOUBLE)) AS prediction_std,
                 {label_count_sql}
-            FROM {config.source_table} s
+            FROM {source_table_sql} s
             {join_sql}
             {where_sql}
             """
@@ -2067,7 +2135,7 @@ class ControlPlaneRepository:
 
         daily_volume_query = f"""
             SELECT CAST(s.{ts_col} AS DATE) AS day_key, COUNT(*) AS row_count
-            FROM {config.source_table} s
+            FROM {source_table_sql} s
             {where_sql}
             GROUP BY CAST(s.{ts_col} AS DATE)
             ORDER BY day_key
@@ -2094,7 +2162,7 @@ class ControlPlaneRepository:
             )
             null_rate_query = f"""
                 SELECT {null_rate_select}
-                FROM {config.source_table} s
+                FROM {source_table_sql} s
                 {where_sql}
             """
             null_rate_frame = (
@@ -2136,7 +2204,8 @@ class ControlPlaneRepository:
         end_date: str | None = None,
     ) -> tuple[str | None, str | None]:
         self.validate_monitor_source(config)
-        ts_col = validate_identifier(config.contract.timestamp_col)
+        source_table_sql = quote_table(config.source_table)
+        ts_col = validate_single_identifier(config.contract.timestamp_col)
         filters: list[str] = []
         params: list[object] = []
         if config.model_id_value and config.contract.model_id_col:
@@ -2160,7 +2229,7 @@ class ControlPlaneRepository:
             SELECT
                 CAST(MIN({quote_column(ts_col)}) AS STRING) AS min_ts,
                 CAST(MAX({quote_column(ts_col)}) AS STRING) AS max_ts
-            FROM {config.source_table}
+            FROM {source_table_sql}
             {where_sql}
         """
         frame = (
@@ -2183,11 +2252,13 @@ class ControlPlaneRepository:
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> str | None:
-        if config.labels_table and config.labels_order_col:
+        source_table_sql = quote_table(config.source_table)
+        labels_table_sql = quote_table(config.labels_table) if config.labels_table else None
+        if labels_table_sql and config.labels_order_col:
             frame = self._source_warehouse.query(
                 f"""
-                SELECT CAST(MAX({quote_column(validate_identifier(config.labels_order_col))}) AS STRING) AS watermark
-                FROM {config.labels_table}
+                SELECT CAST(MAX({quote_column(validate_single_identifier(config.labels_order_col))}) AS STRING) AS watermark
+                FROM {labels_table_sql}
                 """
             )
         elif (
@@ -2201,14 +2272,14 @@ class ControlPlaneRepository:
                 alias="",
             )
             filters.append(
-                f"{quote_column(validate_identifier(config.contract.label_col))} IS NOT NULL"
+                f"{quote_column(validate_single_identifier(config.contract.label_col))} IS NOT NULL"
             )
             where_sql = f"WHERE {' AND '.join(filters)}"
             query = f"""
                 SELECT
-                    CAST(MAX({quote_column(validate_identifier(config.contract.timestamp_col))}) AS STRING) AS watermark,
+                    CAST(MAX({quote_column(validate_single_identifier(config.contract.timestamp_col))}) AS STRING) AS watermark,
                     COUNT(*) AS label_count
-                FROM {config.source_table}
+                FROM {source_table_sql}
                 {where_sql}
             """
             frame = (

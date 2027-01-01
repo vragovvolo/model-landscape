@@ -40,6 +40,7 @@ from model_landscape.services.control_plane import (
 from model_landscape.services.incidents import build_incident_history, build_incidents
 from model_landscape.services.lakebase import LakebaseReadModel
 from model_landscape.services.spark_session import get_spark_session
+from model_landscape.services.sql_utils import quote_table, validate_single_identifier
 from model_landscape.services.table_names import TableNames
 from model_landscape.services.warehouse import WarehouseConnection
 
@@ -467,7 +468,8 @@ _NUMERIC_DISTRIBUTION_SCHEMA = StructType(
 
 
 def _spark_col(name: str):
-    return F.col(f"`{name}`")
+    cleaned = validate_single_identifier(name)
+    return F.col(f"`{cleaned}`")
 
 
 def _safe_float(value: object) -> float | None:
@@ -503,7 +505,11 @@ def _union_all(frames: list[DataFrame]) -> DataFrame | None:
 
 
 def _sql_string_literal(value: str) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
+    text = str(value)
+    if "\x00" in text:
+        raise ValueError("SQL string literal cannot contain NUL bytes")
+    escaped = text.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
 
 
 def _sql_date_literal(value: str) -> str:
@@ -913,6 +919,71 @@ class SparkRefreshRepository(ControlPlaneRepository):
             F.coalesce(F.to_timestamp(F.col("computed_at")), F.current_timestamp()),
         )
 
+    def validate_monitor_source(self, config: MonitorConfig) -> None:
+        source_table_sql = quote_table(config.source_table)
+        if config.model_version_value and not config.contract.model_version_col:
+            raise ValueError("Model Version Value requires a mapped Model Version Column.")
+        if config.model_id_value and not config.contract.model_id_col:
+            raise ValueError("Monitored Model ID Value requires a mapped Model ID Column.")
+
+        source_df = self._read_table(source_table_sql)
+        source_columns = list(source_df.columns)
+        if config.contract.model_id_col and not config.model_id_value:
+            distinct_rows = (
+                source_df.select(_spark_col(config.contract.model_id_col))
+                .where(_spark_col(config.contract.model_id_col).isNotNull())
+                .distinct()
+                .limit(2)
+                .count()
+            )
+            if distinct_rows > 1:
+                raise ValueError(
+                    "Source table contains multiple model_id values. Set Monitored Model ID Value so this monitor targets one model."
+                )
+
+        if not config.labels_table:
+            return
+
+        labels_table_sql = quote_table(config.labels_table)
+        source_join_col = _resolve_source_labels_join_col(
+            source_columns,
+            config.contract.entity_id_col,
+            config.labels_join_col,
+        )
+        if not (config.contract.label_col and config.labels_join_col and source_join_col):
+            raise ValueError(
+                "External labels require External Label Column, External Labels Join Column, and either Entity ID Column or the same join column name in the inference table."
+            )
+
+        labels_df = self._read_table(labels_table_sql)
+        label_columns = set(labels_df.columns)
+        required_columns = {
+            config.contract.label_col,
+            config.labels_join_col,
+        }
+        if config.labels_order_col:
+            required_columns.add(config.labels_order_col)
+        missing = sorted(
+            column for column in required_columns if column and column not in label_columns
+        )
+        if missing:
+            raise ValueError(f"External labels table is missing required columns: {missing}")
+
+        if config.labels_order_col:
+            return
+
+        duplicates = (
+            labels_df.groupBy(_spark_col(config.labels_join_col))
+            .count()
+            .filter(F.col("count") > 1)
+            .limit(1)
+            .count()
+        )
+        if duplicates > 0:
+            raise ValueError(
+                "External labels table contains duplicate join keys. Provide External Labels Order Column so Model Landscape can pick the latest label."
+            )
+
     def _base_source_df(
         self,
         config: MonitorConfig,
@@ -922,7 +993,8 @@ class SparkRefreshRepository(ControlPlaneRepository):
         selected_columns: tuple[str, ...] | None = None,
     ) -> tuple[DataFrame, list[str]]:
         self.validate_monitor_source(config)
-        source_columns = list(self._spark.table(config.source_table).columns)
+        source_table_sql = quote_table(config.source_table)
+        source_columns = list(self._spark.table(source_table_sql).columns)
         select_columns = [
             config.contract.timestamp_col,
             config.contract.prediction_col,
@@ -947,7 +1019,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
             for column in dict.fromkeys(select_columns)
             if column and column in source_columns
         ]
-        df = self._spark.table(config.source_table).select(*projection)
+        df = self._spark.table(source_table_sql).select(*projection)
         if config.model_id_value and config.contract.model_id_col:
             df = df.filter(_spark_col(config.contract.model_id_col) == F.lit(config.model_id_value))
         if config.model_version_value and config.contract.model_version_col:
@@ -986,7 +1058,8 @@ class SparkRefreshRepository(ControlPlaneRepository):
         if not source_join_col or not config.labels_join_col:
             return df
 
-        labels_df = self._read_table(config.labels_table)
+        labels_table_sql = quote_table(config.labels_table)
+        labels_df = self._read_table(labels_table_sql)
         if config.labels_order_col:
             rank_window = Window.partitionBy(_spark_col(config.labels_join_col)).orderBy(
                 _spark_col(config.labels_order_col).desc()
@@ -1123,8 +1196,9 @@ class SparkRefreshRepository(ControlPlaneRepository):
         end_date: str | None = None,
     ) -> str | None:
         if config.labels_table and config.labels_order_col:
+            labels_table_sql = quote_table(config.labels_table)
             row = (
-                self._read_table(config.labels_table)
+                self._read_table(labels_table_sql)
                 .agg(F.max(_spark_col(config.labels_order_col)).cast("string").alias("watermark"))
                 .first()
             )

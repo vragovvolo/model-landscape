@@ -76,7 +76,13 @@ def _copy_source_items(output_dir: Path) -> None:
         source = REPO_ROOT / relative
         target = output_dir / relative
         if source.is_dir():
-            shutil.copytree(source, target, dirs_exist_ok=True)
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(
+                source,
+                target,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            )
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
@@ -101,9 +107,12 @@ def _write_manual_app_yaml(output_dir: Path, args: argparse.Namespace) -> None:
 
 def _copy_built_wheel(output_dir: Path) -> Path | None:
     wheel = find_built_wheel(REPO_ROOT / "dist")
+    target_dir = output_dir / "dist"
+    if target_dir.exists():
+        for stale_wheel in target_dir.glob("*.whl"):
+            stale_wheel.unlink()
     if wheel is None:
         return None
-    target_dir = output_dir / "dist"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / wheel.name
     shutil.copy2(wheel, target)

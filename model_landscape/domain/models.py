@@ -10,6 +10,7 @@ from model_landscape.domain.performance_metrics import (
     normalize_problem_type,
     resolve_default_performance_metric,
 )
+from model_landscape.services.sql_utils import quote_table
 from model_landscape.services.thresholds import normalize_threshold_overrides
 
 REQUIRED_INFERENCE_COLUMNS = ("event_ts", "prediction")
@@ -169,6 +170,10 @@ class MonitorConfig:
     status: str = "active"
 
     def __post_init__(self) -> None:
+        if self.source_table:
+            quote_table(self.source_table)
+        if self.labels_table:
+            quote_table(self.labels_table)
         if self.mlflow is None:
             # Callers without MLflow lineage may pass None; persistence expects an object.
             object.__setattr__(self, "mlflow", MLflowLineage())

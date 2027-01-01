@@ -180,6 +180,14 @@ class TestFailedRecently:
         now = pd.Timestamp("2026-01-15T12:00:00", tz="UTC")
         assert _failed_recently(state, now) is False
 
+    def test_backoff_exact_boundary(self) -> None:
+        state = _make_state(
+            consecutive_failures=2,
+            backoff_until="2026-01-15T12:00:00+00:00",
+        )
+        now = pd.Timestamp("2026-01-15T12:00:00", tz="UTC")
+        assert _failed_recently(state, now) is False
+
 
 # ---------------------------------------------------------------------------
 # Bootstrap range

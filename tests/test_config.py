@@ -78,3 +78,86 @@ def test_blank_lakebase_setting_uses_postgres_fallback(monkeypatch) -> None:
             assert settings.control_plane_schema == "customer_schema"
     finally:
         _reload_config()
+
+
+def test_settings_instantiation_reads_current_env_without_reload(monkeypatch) -> None:
+    monkeypatch.setenv("CONTROL_PLANE_CATALOG", "  trimmed_catalog  ")
+    monkeypatch.setenv("CONTROL_PLANE_SCHEMA", "  trimmed_schema  ")
+    monkeypatch.setenv("APP_TITLE", "  Custom Title  ")
+
+    current = config_module.Settings()
+
+    assert current.control_plane_catalog == "trimmed_catalog"
+    assert current.control_plane_schema == "trimmed_schema"
+    assert current.app_title == "Custom Title"
+
+
+@pytest.mark.parametrize("blank_value", ["", "   "])
+def test_blank_incident_alert_env_values_preserve_non_empty_defaults(
+    monkeypatch, blank_value: str
+) -> None:
+    monkeypatch.setenv("INCIDENT_ALERT_MIN_SEVERITY", blank_value)
+    monkeypatch.setenv("INCIDENT_ALERT_SCHEDULE", blank_value)
+    monkeypatch.setenv("INCIDENT_ALERT_TIMEZONE", blank_value)
+    monkeypatch.setenv("INCIDENT_ALERT_DESTINATION_IDS", blank_value)
+    monkeypatch.setenv("INCIDENT_ALERT_EMAILS", blank_value)
+    monkeypatch.setenv("INCIDENT_ALERT_NAME", blank_value)
+    monkeypatch.setenv("MODEL_LANDSCAPE_APP_URL", blank_value)
+
+    current = config_module.Settings()
+
+    assert current.incident_alert_min_severity == "critical"
+    assert current.incident_alert_schedule == "0 */15 * * * ?"
+    assert current.incident_alert_timezone == "UTC"
+    assert current.incident_alert_destination_ids == ""
+    assert current.incident_alert_emails == ""
+    assert current.incident_alert_name == ""
+    assert current.app_url == ""
+
+
+def test_require_user_auth_and_namespace_override_defaults_depend_on_app_port(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("REQUIRE_USER_AUTH", raising=False)
+    monkeypatch.delenv("ALLOW_SESSION_NAMESPACE_OVERRIDE", raising=False)
+    monkeypatch.delenv("DATABRICKS_APP_PORT", raising=False)
+
+    local = config_module.Settings()
+    assert local.require_user_auth is False
+    assert local.allow_session_namespace_override is True
+
+    monkeypatch.setenv("DATABRICKS_APP_PORT", "8000")
+    deployed = config_module.Settings()
+    assert deployed.require_user_auth is True
+    assert deployed.allow_session_namespace_override is False
+
+    monkeypatch.setenv("REQUIRE_USER_AUTH", "false")
+    monkeypatch.setenv("ALLOW_SESSION_NAMESPACE_OVERRIDE", "true")
+    overridden = config_module.Settings()
+    assert overridden.require_user_auth is False
+    assert overridden.allow_session_namespace_override is True
+
+
+def test_lakebase_password_is_excluded_from_settings_repr(monkeypatch) -> None:
+    monkeypatch.setenv("LAKEBASE_PASSWORD", "super-secret-pg-password")
+
+    current = config_module.Settings()
+
+    assert current.lakebase_password == "super-secret-pg-password"
+    assert "super-secret-pg-password" not in repr(current)
+
+
+@pytest.mark.parametrize("bad_bool", ["ture", "enabled", "y", "maybe"])
+def test_invalid_require_user_auth_value_fails_closed_when_app_port_set(
+    monkeypatch, caplog, bad_bool: str
+) -> None:
+    monkeypatch.setenv("DATABRICKS_APP_PORT", "8000")
+    monkeypatch.setenv("REQUIRE_USER_AUTH", bad_bool)
+    monkeypatch.setenv("ALLOW_SESSION_NAMESPACE_OVERRIDE", bad_bool)
+
+    with caplog.at_level("WARNING"):
+        current = config_module.Settings()
+
+    assert current.require_user_auth is True
+    assert current.allow_session_namespace_override is False
+    assert "not a valid boolean" in caplog.text
