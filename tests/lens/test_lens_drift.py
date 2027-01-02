@@ -18,6 +18,7 @@ from model_landscape.lens.drift import (
     _build_numeric_sketch,
     _compare_categorical_sketches,
     _compare_numeric_sketches,
+    _compute_ks_from_sketches,
     classify_drift,
     compute_psi,
     log_drift,
@@ -803,3 +804,148 @@ def test_snapshot_download_missing_message_ignores_path_keywords(experiment_id, 
                     predictions=preds,
                     reference_features=df,
                 )
+
+
+def test_numeric_ks_matches_scipy_across_skewed_outlier_shifted_and_binary(experiment_id):
+    scipy_stats = pytest.importorskip("scipy.stats")
+    mlflow.set_experiment(experiment_id=experiment_id)
+
+    rng = np.random.default_rng(42)
+    n = 5000
+
+    outlier_cur = rng.normal(3.0, 1.0, size=n)
+    outlier_cur[0] = 1_000_000.0
+
+    cases: dict[str, tuple[np.ndarray, np.ndarray]] = {
+        "lognormal_identical": (
+            rng.lognormal(0.0, 2.0, size=n),
+            rng.lognormal(0.0, 2.0, size=n),
+        ),
+        "lognormal_x3": (
+            rng.lognormal(0.0, 2.0, size=n),
+            rng.lognormal(0.0, 2.0, size=n) * 3.0,
+        ),
+        "normal_3sd_outlier": (
+            rng.normal(0.0, 1.0, size=n),
+            outlier_cur,
+        ),
+        "normal_05sd": (
+            rng.normal(0.0, 1.0, size=n),
+            rng.normal(0.5, 1.0, size=n),
+        ),
+        "binary_5_to_95": (
+            rng.binomial(1, 0.05, size=n).astype(float),
+            rng.binomial(1, 0.95, size=n).astype(float),
+        ),
+    }
+
+    ref_df = pd.DataFrame({name: ref_vals for name, (ref_vals, _) in cases.items()})
+    cur_df = pd.DataFrame({name: cur_vals for name, (_, cur_vals) in cases.items()})
+
+    with mlflow.start_run(run_name="ks_ref") as ref_run:
+        save_snapshot(ref_df)
+        ref_id = ref_run.info.run_id
+
+    with mlflow.start_run(run_name="ks_cur"):
+        result = log_drift(reference_run_id=ref_id, features=cur_df)
+
+    by_name = {feat["name"]: feat for feat in result["features"]}
+    assert set(by_name) == set(cases)
+
+    for name, (ref_vals, cur_vals) in cases.items():
+        scipy_ks = float(scipy_stats.ks_2samp(ref_vals, cur_vals).statistic)
+        logged_ks = by_name[name]["ks_statistic"]
+        logged_msg = f"{name}: logged_ks={logged_ks}, scipy_ks={scipy_ks}"
+        assert abs(logged_ks - scipy_ks) < 0.03, logged_msg
+
+        ref_sketch, _ = _build_numeric_sketch(ref_vals, n_bins=20)
+        cur_sketch, _ = _build_numeric_sketch(cur_vals, n_bins=20)
+        sketch_only_ks = _compute_ks_from_sketches(ref_sketch, cur_sketch, cur_raw=None)
+        sketch_msg = f"{name} (sketch-only): ks={sketch_only_ks}, scipy_ks={scipy_ks}"
+        assert 0.0 <= sketch_only_ks <= scipy_ks + 0.03, sketch_msg
+        if name == "normal_3sd_outlier":
+            assert sketch_only_ks >= 0.75, sketch_msg
+        elif name == "binary_5_to_95":
+            assert sketch_only_ks >= 0.85, sketch_msg
+        elif name == "lognormal_identical":
+            assert sketch_only_ks <= 0.03, sketch_msg
+        elif name == "lognormal_x3":
+            assert sketch_only_ks > 0.0, sketch_msg
+
+
+def test_numeric_ks_handles_lower_endpoint_ties_and_identical_binary():
+    binary_ref = np.r_[np.zeros(4750, dtype=float), np.ones(250, dtype=float)]
+    bin_sketch, bin_raw = _build_numeric_sketch(binary_ref, n_bins=20)
+    assert _compute_ks_from_sketches(bin_sketch, bin_sketch, cur_raw=bin_raw) == 0.0
+    assert _compute_ks_from_sketches(bin_sketch, bin_sketch, cur_raw=None) == 0.0
+
+    min_ref = np.r_[np.full(5000, 0.0), np.arange(1, 5001, dtype=float)]
+    min_cur = min_ref.copy()
+    min_cur[0] = -1.0
+    min_ref_sketch, min_ref_raw = _build_numeric_sketch(min_ref, n_bins=20)
+    min_cur_sketch, min_cur_raw = _build_numeric_sketch(min_cur, n_bins=20)
+    assert _compute_ks_from_sketches(min_ref_sketch, min_ref_sketch, cur_raw=min_ref_raw) == 0.0
+    min_cur_ks = _compute_ks_from_sketches(min_ref_sketch, min_cur_sketch, cur_raw=min_cur_raw)
+    assert min_cur_ks == pytest.approx(0.0001, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        np.array([1.0, 2.0]),
+        np.array([1.0, 2.0, 3.0]),
+        np.array([0.0, 0.0, 0.0, 0.0, 100.0]),
+        np.arange(10.0),
+        np.array([0.0] * 9 + [1.0]),
+    ],
+)
+def test_numeric_ks_zero_for_small_n_identical_distributions(experiment_id, values):
+    mlflow.set_experiment(experiment_id=experiment_id)
+    df = pd.DataFrame({"x": values})
+    with mlflow.start_run(run_name="small_n_ref") as ref_run:
+        save_snapshot(df)
+        ref_id = ref_run.info.run_id
+    with mlflow.start_run(run_name="small_n_cur"):
+        result = log_drift(reference_run_id=ref_id, features=df)
+    assert result["features"][0]["ks_statistic"] == 0.0
+
+
+def test_numeric_ks_zero_for_zero_inflated_identical_distribution(experiment_id):
+    mlflow.set_experiment(experiment_id=experiment_id)
+    values = np.concatenate(
+        [
+            np.linspace(-1.0, -0.01, 2600),
+            np.zeros(4800),
+            np.linspace(0.01, 1.07, 2600),
+        ]
+    )
+    df = pd.DataFrame({"x": values})
+    with mlflow.start_run(run_name="zi_ref") as ref_run:
+        save_snapshot(df)
+        ref_id = ref_run.info.run_id
+    with mlflow.start_run(run_name="zi_cur"):
+        result = log_drift(reference_run_id=ref_id, features=df)
+    assert result["features"][0]["ks_statistic"] == 0.0
+
+
+def test_numeric_ks_outlier_adjacent_to_tied_jump_stays_accurate(experiment_id):
+    mlflow.set_experiment(experiment_id=experiment_id)
+    min_ref = np.r_[np.full(5000, 0.0), np.arange(1, 5001, dtype=float)]
+    min_cur = min_ref.copy()
+    min_cur[0] = -94995.0
+
+    max_ref = np.r_[np.arange(5000, dtype=float), np.full(5000, 5000.0)]
+    max_cur = max_ref.copy()
+    max_cur[-1] = 99995.0
+
+    ref_df = pd.DataFrame({"min_tied": min_ref, "max_tied": max_ref})
+    cur_df = pd.DataFrame({"min_tied": min_cur, "max_tied": max_cur})
+    with mlflow.start_run(run_name="jump_ref") as ref_run:
+        save_snapshot(ref_df)
+        ref_id = ref_run.info.run_id
+    with mlflow.start_run(run_name="jump_cur"):
+        result = log_drift(reference_run_id=ref_id, features=cur_df)
+
+    by_name = {feat["name"]: feat for feat in result["features"]}
+    assert by_name["min_tied"]["ks_statistic"] == pytest.approx(0.0001, abs=1e-6)
+    assert by_name["max_tied"]["ks_statistic"] == pytest.approx(0.0001, abs=1e-6)
