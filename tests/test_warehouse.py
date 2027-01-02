@@ -1018,3 +1018,175 @@ def test_force_new_evicts_idle_connection_at_capacity_and_base_exception_release
     assert wh._active_connections == {}
     assert wh._connection_auth_modes == {}
     wh.close()
+
+
+def test_checkout_eviction_close_base_exception_preserves_pool_invariants(monkeypatch) -> None:
+    class _CancellationError(BaseException):
+        pass
+
+    opened: list[_TrackedConnection] = []
+
+    def fake_connect(*, server_hostname, http_path, access_token=None, **kwargs):
+        conn = _TrackedConnection(conn_id=len(opened) + 1)
+        opened.append(conn)
+        return conn
+
+    _install_fake_databricks(monkeypatch, connect_fn=fake_connect)
+    wh = WarehouseConnection(
+        warehouse_id="wh-evict-cancel",
+        host="ws.cloud.databricks.com",
+        max_connections=1,
+        socket_timeout=0.2,
+    )
+
+    wh.query("SELECT 1")
+    assert len(opened) == 1
+    assert wh._open_count == 1
+    assert len(wh._idle_connections) == 1
+
+    def interrupt_close() -> None:
+        raise _CancellationError("eviction close cancelled")
+
+    monkeypatch.setattr(opened[0], "close", interrupt_close)
+
+    with pytest.raises(_CancellationError, match="eviction close cancelled"):
+        wh._checkout_connection(force_new=True)
+
+    assert wh._open_count == 0
+    assert wh._active_connections == {}
+    assert wh._idle_connections == []
+    assert wh._connection_auth_modes == {}
+
+    conn, gen, _mode = wh._checkout_connection()
+    assert conn is opened[1]
+    assert wh._open_count == 1
+    wh._checkin_connection(conn, gen)
+    wh.close()
+    assert wh._open_count == 0
+
+
+def test_checkout_eviction_close_base_exception_notifies_blocked_waiter(monkeypatch) -> None:
+    class _CancellationError(BaseException):
+        pass
+
+    evict_close_entered = threading.Event()
+    allow_evict_close_raise = threading.Event()
+    opened: list[_TrackedConnection] = []
+
+    def fake_connect(*, server_hostname, http_path, access_token=None, **kwargs):
+        conn = _TrackedConnection(conn_id=len(opened) + 1)
+        opened.append(conn)
+        return conn
+
+    _install_fake_databricks(monkeypatch, connect_fn=fake_connect)
+    wh = WarehouseConnection(
+        warehouse_id="wh-evict-waiter",
+        host="ws.cloud.databricks.com",
+        max_connections=1,
+        socket_timeout=0.5,
+    )
+
+    wh.query("SELECT 1")
+    assert len(opened) == 1
+
+    def blocking_cancel_close() -> None:
+        evict_close_entered.set()
+        assert allow_evict_close_raise.wait(timeout=2.0)
+        raise _CancellationError("cancelled during eviction close")
+
+    monkeypatch.setattr(opened[0], "close", blocking_cancel_close)
+
+    evictor_errors: list[BaseException] = []
+    waiter_errors: list[BaseException] = []
+    waiter_result: list[tuple[object, int, str | None]] = []
+
+    def evictor_worker() -> None:
+        try:
+            wh._checkout_connection(force_new=True)
+        except BaseException as exc:
+            evictor_errors.append(exc)
+
+    def waiter_worker() -> None:
+        try:
+            waiter_result.append(wh._checkout_connection())
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            waiter_errors.append(exc)
+
+    evictor = threading.Thread(target=evictor_worker)
+    evictor.start()
+    assert evict_close_entered.wait(timeout=2.0)
+
+    waiter = threading.Thread(target=waiter_worker)
+    waiter.start()
+    waiter.join(timeout=0.05)
+    assert waiter.is_alive()
+
+    allow_evict_close_raise.set()
+    evictor.join(timeout=2.0)
+    waiter.join(timeout=2.0)
+
+    assert not evictor.is_alive()
+    assert not waiter.is_alive()
+    assert len(evictor_errors) == 1
+    assert isinstance(evictor_errors[0], _CancellationError)
+    assert waiter_errors == []
+    assert len(waiter_result) == 1
+    conn, gen, _mode = waiter_result[0]
+    assert conn is opened[1]
+    assert wh._open_count == 1
+
+    wh._checkin_connection(conn, gen)
+    wh.close()
+    assert wh._open_count == 0
+    assert wh._active_connections == {}
+    assert wh._idle_connections == []
+
+
+def test_find_sql_placeholders_and_resolve_params_handle_nested_block_comments() -> None:
+    wh = WarehouseConnection.__new__(WarehouseConnection)
+
+    nested = "SELECT /* outer /* inner */ %s still comment */ %s"
+    assert warehouse_module._find_sql_placeholders(nested) == [nested.rindex("%s")]
+    assert wh._resolve_params(nested, ("val",)) == (
+        "SELECT /* outer /* inner */ %s still comment */ :p0",
+        {"p0": "val"},
+    )
+
+    deep_nested = "SELECT /* a /* b /* c %s */ %s */ %s */ %s"
+    assert warehouse_module._find_sql_placeholders(deep_nested) == [deep_nested.rindex("%s")]
+    assert wh._resolve_params(deep_nested, (123,)) == (
+        "SELECT /* a /* b /* c %s */ %s */ %s */ :p0",
+        {"p0": 123},
+    )
+
+    adjacent = "SELECT /*/**/*/ %s"
+    assert wh._resolve_params(adjacent, ("adj",)) == ("SELECT /*/**/*/ :p0", {"p0": "adj"})
+
+    unclosed = "SELECT %s /* outer /* inner */ %s"
+    assert warehouse_module._find_sql_placeholders(unclosed) == [unclosed.index("%s")]
+    assert wh._resolve_params(unclosed, ("ok",)) == (
+        "SELECT :p0 /* outer /* inner */ %s",
+        {"p0": "ok"},
+    )
+
+    mixed = (
+        "SELECT '/* %s */', 'it''s /* %s */', '\\'/* %s', "
+        '`col_/*_%s`, "/* %s */" '
+        "-- /* %s\n"
+        "/* outer /* inner %s */ %s */ "
+        "FROM t WHERE a = %s AND b = %s"
+    )
+    resolved_sql, resolved_params = wh._resolve_params(mixed, (1, 2))
+    assert resolved_params == {"p0": 1, "p1": 2}
+    prefix = "SELECT '/* %s */', 'it''s /* %s */', '\\'/* %s', `col_/*_%s`, \"/* %s */\""
+    assert prefix in resolved_sql
+    assert "-- /* %s\n" in resolved_sql
+    assert "/* outer /* inner %s */ %s */" in resolved_sql
+    assert resolved_sql.endswith("FROM t WHERE a = :p0 AND b = :p1")
+
+    with pytest.raises(ValueError, match="Parameter count mismatch"):
+        wh._resolve_params(nested, (1, 2))
+    with pytest.raises(ValueError, match="Parameter count mismatch"):
+        wh._resolve_params("SELECT /* outer /* inner */ %s still comment */", (1,))
+    with pytest.raises(ValueError, match="Parameter count mismatch"):
+        wh._resolve_params(nested, ())

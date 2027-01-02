@@ -118,20 +118,23 @@ def _timestamp_duration_ms(run: dict[str, Any]) -> int | None:
 
 def _stage_timing_summary(run: dict[str, Any]) -> tuple[int, bool]:
     explicit_values = [_safe_optional_int(run.get(column)) for column, _ in _STAGES]
+    has_complete_stages = all(value is not None and value >= 0 for value in explicit_values)
     positive_sum = sum(value for value in explicit_values if value is not None and value > 0)
-    return positive_sum, positive_sum > 0
+    return positive_sum, has_complete_stages and positive_sum > 0
 
 
 def _duration_ms(run: dict[str, Any]) -> int:
     total = _safe_optional_int(run.get("total_duration_ms"))
     if total is not None and total > 0:
         return total
-    stage_sum, _ = _stage_timing_summary(run)
-    if stage_sum > 0:
+    stage_sum, has_usable_stage_telemetry = _stage_timing_summary(run)
+    if has_usable_stage_telemetry:
         return stage_sum
     derived_ms = _timestamp_duration_ms(run)
-    if derived_ms is not None and derived_ms >= 0:
+    if derived_ms is not None and derived_ms > 0:
         return derived_ms
+    if stage_sum > 0:
+        return stage_sum
     return 0
 
 
