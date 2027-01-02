@@ -66,7 +66,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--use-lakebase-read-model",
         action="store_true",
-        help="Emit the optional Lakebase flags in the generated refresh job payload.",
+        help="Enable the optional Lakebase read model in generated app and refresh job configs.",
     )
     return parser.parse_args()
 
@@ -100,7 +100,9 @@ def _write_manual_app_yaml(output_dir: Path, args: argparse.Namespace) -> None:
         bootstrap_refresh_job_name=args.bootstrap_refresh_job_name,
         lakebase_instance_name=args.lakebase_instance_name,
         lakebase_database_name=args.lakebase_database_name,
+        lakebase_pguser=args.lakebase_pguser,
         lakebase_schema=args.lakebase_schema,
+        use_lakebase_read_model=args.use_lakebase_read_model,
     )
     (output_dir / "app.yaml").write_text(build_manual_app_yaml(settings))
 

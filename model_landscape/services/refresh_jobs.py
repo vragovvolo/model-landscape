@@ -751,8 +751,12 @@ def build_refresh_job_named_params(
 
     use_lakebase = bool(getattr(settings, "use_lakebase_read_model", True))
     resolved_lakebase_schema = _clean(lakebase_schema) or _clean(settings.lakebase_schema)
-    resolved_lakebase_instance = _clean(lakebase_instance_name)
-    resolved_lakebase_database = _clean(lakebase_database_name)
+    resolved_lakebase_instance = _clean(lakebase_instance_name) or _clean(
+        getattr(settings, "lakebase_instance_name", "")
+    )
+    resolved_lakebase_database = _clean(lakebase_database_name) or _clean(
+        getattr(settings, "lakebase_database_name", "")
+    )
     resolved_lakebase_host = _clean(settings.lakebase_host)
 
     if (
@@ -775,6 +779,8 @@ def build_refresh_job_named_params(
             params["lakebase_sslmode"] = _clean(settings.lakebase_sslmode)
         if resolved_lakebase_schema:
             params["lakebase_schema"] = resolved_lakebase_schema
+    else:
+        params["use_lakebase_read_model"] = "false"
 
     return params
 

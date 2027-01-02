@@ -90,6 +90,15 @@ variables:
 targets:
   dev:
     mode: development
+    resources:
+      apps:
+        control_plane:
+          config:
+            env:
+              - name: LAKEBASE_INSTANCE_NAME
+                value: ${var.lakebase_instance_name}
+              - name: LAKEBASE_DATABASE_NAME
+                value: ${var.lakebase_database_name}
     workspace:
       root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
   warehouse_only:
@@ -115,6 +124,15 @@ targets:
     variables:
       app_name: model-landscape
       refresh_schedule_pause_status: UNPAUSED
+    resources:
+      apps:
+        control_plane:
+          config:
+            env:
+              - name: LAKEBASE_INSTANCE_NAME
+                value: ${var.lakebase_instance_name}
+              - name: LAKEBASE_DATABASE_NAME
+                value: ${var.lakebase_database_name}
     workspace:
       # Keep deployment state private to the deploying user or service principal.
       root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}

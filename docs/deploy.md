@@ -47,8 +47,17 @@ Use Databricks CLI **1.28.0 or newer**. The bundle uses inline app configuration
   app reads source tables as the signed-in user (see
   [Who reads what](#who-reads-what)); `REQUIRE_USER_AUTH=true` makes a missing
   user token an error rather than a silent fallback to the app service principal
-- catalog and schema come from bundle variables; the default app configuration
-  omits unused optional settings because empty inline values fail deployment validation
+- catalog, schema, and Lakebase settings come from bundle variables; `resources/app.yml`
+  propagates the shared `USE_LAKEBASE_READ_MODEL` and `LAKEBASE_SCHEMA` entries, while the
+  classic `dev` and `prod` targets in `databricks.yml` append `LAKEBASE_INSTANCE_NAME` and
+  `LAKEBASE_DATABASE_NAME` (the app uses its service principal OAuth identity; `LAKEBASE_PGUSER`
+  is scoped to the refresh job in `resources/jobs.yml`). In `warehouse_only`,
+  `USE_LAKEBASE_READ_MODEL="false"` and `LAKEBASE_INSTANCE_NAME`/`LAKEBASE_DATABASE_NAME` are
+  omitted so Databricks Apps never receives empty environment entries
+- Gunicorn starts with `--config python:model_landscape.gunicorn_config`, which binds
+  `0.0.0.0:<port>` dynamically from `PORT`, falling back to `DATABRICKS_APP_PORT` and then
+  `8000`; each Gunicorn worker maintains its own SQL Warehouse and Lakebase connection pools
+  (default 8 connections per pool per worker, scaling as `workers * pool_max_connections`)
 - the CLI resolves those references and writes the deployed `app.yaml`; the checked-in
   template contains no workspace IDs
 - `bundle run control_plane` deploys the app source and starts the app
@@ -303,10 +312,13 @@ databricks bundle deploy -t warehouse_only --profile <profile> &&
 databricks bundle run control_plane -t warehouse_only --profile <profile>
 ```
 
-For classic refresh with Lakebase synchronization, also set the existing database
-configuration before deploying. Configure app-side Lakebase reads through the
-Workspace Setup fields, or add nonempty Lakebase environment entries to the app
-resource's `config.env`. Do not add empty optional entries:
+For classic refresh with Lakebase synchronization, set non-empty `lakebase_instance_name`
+and `lakebase_database_name` bundle variables before deploying (`dev`/`prod` propagate
+`USE_LAKEBASE_READ_MODEL`, `LAKEBASE_INSTANCE_NAME`, `LAKEBASE_DATABASE_NAME`, and
+`LAKEBASE_SCHEMA` into the app container and pass `lakebase_pguser` to the refresh job;
+`warehouse_only` sets `USE_LAKEBASE_READ_MODEL="false"`, omits
+`LAKEBASE_INSTANCE_NAME`/`LAKEBASE_DATABASE_NAME` from app `config.env`, and explicit
+refresh triggers pass `use_lakebase_read_model=false` when Lakebase is disabled):
 
 ```bash
 export BUNDLE_VAR_refresh_node_type_id="<spark-node-type-id>"

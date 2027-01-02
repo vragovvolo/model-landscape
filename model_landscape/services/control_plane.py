@@ -4669,33 +4669,277 @@ class ControlPlaneRepository:
             """
         )
 
+    def _get_dashboard_source_revision(self) -> tuple[str, int] | None:
+        import hashlib
+
+        frame = self._warehouse.query(
+            f"""
+            WITH config_state AS (
+                SELECT
+                    'config' AS source_kind,
+                    model_key,
+                    status AS state_value,
+                    CAST(updated_at AS STRING) AS watermark_ts
+                FROM {self._table_names.monitor_configs}
+            ),
+            latest_published AS (
+                SELECT
+                    'published' AS source_kind,
+                    model_key,
+                    generation_id AS state_value,
+                    CAST(published_at AS STRING) AS watermark_ts
+                FROM (
+                    SELECT
+                        model_key,
+                        generation_id,
+                        published_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY model_key
+                            ORDER BY published_at DESC, completed_at DESC, started_at DESC
+                        ) AS row_num
+                    FROM {self._table_names.refresh_runs}
+                    WHERE generation_id IS NOT NULL
+                      AND generation_id <> ''
+                      AND published_at IS NOT NULL
+                ) ranked_generations
+                WHERE row_num = 1
+            )
+            SELECT source_kind, model_key, state_value, watermark_ts
+            FROM config_state
+            UNION ALL
+            SELECT source_kind, model_key, state_value, watermark_ts
+            FROM latest_published
+            """
+        )
+        if not isinstance(frame, pd.DataFrame):
+            return None
+        required_columns = {"source_kind", "model_key", "state_value", "watermark_ts"}
+        if not required_columns.issubset(set(frame.columns)):
+            return None
+
+        active_configs: list[tuple[str, str]] = []
+        all_configs: list[tuple[str, str, str]] = []
+        published_generations: list[tuple[str, str, str]] = []
+        max_data_watermark_us = 0
+
+        for _, row in frame.iterrows():
+            source_kind = _as_text(row.get("source_kind")).strip().lower()
+            model_key = _as_text(row.get("model_key")).strip()
+            state_value = _as_text(row.get("state_value")).strip()
+            watermark_raw = _as_text(row.get("watermark_ts")).strip()
+            parsed_ts = _parse_utc_timestamp(watermark_raw)
+            watermark_iso = parsed_ts.isoformat() if parsed_ts is not None else watermark_raw
+            if parsed_ts is not None:
+                ts_us = LakebaseReadModel.datetime_to_epoch_us(parsed_ts.to_pydatetime())
+                if ts_us > max_data_watermark_us:
+                    max_data_watermark_us = ts_us
+            if source_kind == "config":
+                normalized_status = state_value.lower()
+                all_configs.append((model_key, normalized_status, watermark_iso))
+                if normalized_status == "active":
+                    active_configs.append((model_key, watermark_iso))
+            elif source_kind == "published":
+                published_generations.append((model_key, state_value, watermark_iso))
+
+        active_configs.sort()
+        all_configs.sort()
+        published_generations.sort()
+        payload = {
+            "active_configs": active_configs,
+            "all_configs": all_configs,
+            "published": published_generations,
+        }
+        canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+        revision = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return revision, max_data_watermark_us
+
+    def _replace_read_model_projection(
+        self,
+        *,
+        configs: list[MonitorConfig],
+        summary: pd.DataFrame,
+        incidents: pd.DataFrame,
+        source_revision: str,
+        source_watermark_us: int,
+    ) -> bool:
+        import inspect
+
+        replace_fn = self._read_model.replace_dashboard_projection
+        kwargs: dict[str, Any] = {
+            "configs": configs,
+            "summary": summary,
+            "incidents": incidents,
+        }
+        try:
+            params = inspect.signature(replace_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        if accepts_var_kw or "source_revision" in params:
+            kwargs["source_revision"] = source_revision
+        if accepts_var_kw or "source_watermark_us" in params:
+            kwargs["source_watermark_us"] = source_watermark_us
+        result = replace_fn(**kwargs)
+        return True if result is None else bool(result)
+
+    def _mark_read_model_degraded(
+        self,
+        error_message: str,
+        *,
+        max_watermark_us: int | None = None,
+    ) -> None:
+        import inspect
+
+        marker = getattr(self._read_model, "mark_projection_degraded", None)
+        if not callable(marker):
+            return
+        try:
+            params = inspect.signature(marker).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        if max_watermark_us is not None and (accepts_var_kw or "max_watermark_us" in params):
+            marker(error_message, max_watermark_us=max_watermark_us)
+            return
+        marker(error_message)
+
     def _sync_read_model(self) -> None:
         if not self._read_model or not self._read_model.configured:
             return
+        called_replace = False
+        capture_watermark_us: int | None = None
         try:
-            self._read_model.replace_dashboard_projection(
-                configs=self.list_monitor_configs(status="active"),
-                summary=self._get_monitor_summary_from_warehouse(),
-                incidents=self._get_open_incidents_from_warehouse(),
+            capture_watermark_us = LakebaseReadModel.next_watermark_us()
+            rev_before = self._get_dashboard_source_revision()
+            configs = self.list_monitor_configs(status="active")
+            summary = self._get_monitor_summary_from_warehouse()
+            incidents = self._get_open_incidents_from_warehouse()
+            rev_after = self._get_dashboard_source_revision()
+
+            if rev_before is not None and rev_after is not None and rev_before[0] != rev_after[0]:
+                capture_watermark_us = LakebaseReadModel.next_watermark_us()
+                rev_before = rev_after
+                configs = self.list_monitor_configs(status="active")
+                summary = self._get_monitor_summary_from_warehouse()
+                incidents = self._get_open_incidents_from_warehouse()
+                rev_after = self._get_dashboard_source_revision()
+
+            if rev_before is not None and rev_after is not None and rev_before[0] != rev_after[0]:
+                logger.warning(
+                    "Warehouse revision changed during read-model snapshot capture; "
+                    "skipping projection replacement and marking projection degraded."
+                )
+                self._mark_read_model_degraded(
+                    "Warehouse revision changed during read-model snapshot capture",
+                    max_watermark_us=max(rev_after[1], capture_watermark_us),
+                )
+                return
+
+            if rev_before is not None and rev_after is not None:
+                source_revision = rev_after[0]
+                source_watermark_us = max(rev_after[1], capture_watermark_us)
+            else:
+                source_revision = ""
+                source_watermark_us = capture_watermark_us
+
+            called_replace = True
+            self._replace_read_model_projection(
+                configs=configs,
+                summary=summary,
+                incidents=incidents,
+                source_revision=source_revision,
+                source_watermark_us=source_watermark_us,
             )
         except Exception as error:
+            if not called_replace:
+                self._mark_read_model_degraded(
+                    str(error),
+                    max_watermark_us=capture_watermark_us,
+                )
             logger.warning("Lakebase read-model sync failed: %s", error)
 
-    def _read_model_projection_synced(self) -> bool:
+    @staticmethod
+    def _call_has_synced_projection(
+        checker: Callable[..., Any],
+        *,
+        expected_source_revision: str | None,
+    ) -> bool:
+        import inspect
+
+        try:
+            params = inspect.signature(checker).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        if accepts_var_kw or "expected_source_revision" in params:
+            return bool(checker(expected_source_revision=expected_source_revision))
+        return bool(checker())
+
+    def _read_model_projection_fresh(self) -> tuple[bool, str]:
         if not self._read_model or not self._read_model.configured:
-            return False
+            return False, "read model not configured"
         checker = getattr(self._read_model, "has_synced_projection", None)
         if not callable(checker):
-            return False
-        return bool(checker())
+            return False, "freshness checker unavailable"
+
+        metadata_getter = getattr(self._read_model, "get_projection_metadata", None)
+        if callable(metadata_getter):
+            meta = metadata_getter()
+            if meta is not None:
+                sync_status = str(meta.get("sync_status") or "").strip().lower()
+                if sync_status == "degraded":
+                    last_error = str(meta.get("last_error") or "").strip()
+                    if last_error:
+                        return False, f"sync_status=degraded: {last_error}"
+                    return False, "sync_status=degraded"
+                if sync_status not in {"ready", "legacy"}:
+                    return False, f"sync_status={sync_status or 'unknown'}"
+            elif not self._call_has_synced_projection(checker, expected_source_revision=None):
+                return False, "projection not synced"
+
+        try:
+            source_rev = self._get_dashboard_source_revision()
+        except Exception as error:
+            return False, f"warehouse source revision check failed: {error}"
+
+        expected_revision = source_rev[0] if source_rev is not None else None
+        if not self._call_has_synced_projection(
+            checker, expected_source_revision=expected_revision
+        ):
+            if expected_revision is not None:
+                return False, "source_revision mismatch"
+            return False, "projection not ready"
+        return True, "ready"
+
+    def _read_model_projection_synced(self) -> bool:
+        is_fresh, _reason = self._read_model_projection_fresh()
+        return is_fresh
 
     def get_monitor_summary(self) -> pd.DataFrame:
         if self._read_model and self._read_model.configured:
             try:
-                summary = self._read_model.get_monitor_summary()
-                if not summary.empty or self._read_model_projection_synced():
-                    return summary
-                logger.warning("Lakebase summary read returned no rows, falling back to warehouse.")
+                checker = getattr(self._read_model, "has_synced_projection", None)
+                if callable(checker):
+                    is_fresh, reason = self._read_model_projection_fresh()
+                    if is_fresh:
+                        return self._read_model.get_monitor_summary()
+                    logger.warning(
+                        "Lakebase dashboard projection is stale or degraded (%s); falling back to warehouse.",
+                        reason,
+                    )
+                else:
+                    summary = self._read_model.get_monitor_summary()
+                    if not summary.empty:
+                        return summary
+                    logger.warning(
+                        "Lakebase summary read returned no rows, falling back to warehouse."
+                    )
             except Exception as error:
                 logger.warning("Lakebase summary read failed, falling back to warehouse: %s", error)
         return self._get_monitor_summary_from_warehouse()
@@ -4703,12 +4947,22 @@ class ControlPlaneRepository:
     def get_open_incidents(self) -> pd.DataFrame:
         if self._read_model and self._read_model.configured:
             try:
-                incidents = self._read_model.get_open_incidents()
-                if not incidents.empty or self._read_model_projection_synced():
-                    return incidents
-                logger.warning(
-                    "Lakebase incidents read returned no rows, falling back to warehouse."
-                )
+                checker = getattr(self._read_model, "has_synced_projection", None)
+                if callable(checker):
+                    is_fresh, reason = self._read_model_projection_fresh()
+                    if is_fresh:
+                        return self._read_model.get_open_incidents()
+                    logger.warning(
+                        "Lakebase dashboard projection is stale or degraded (%s); falling back to warehouse.",
+                        reason,
+                    )
+                else:
+                    incidents = self._read_model.get_open_incidents()
+                    if not incidents.empty:
+                        return incidents
+                    logger.warning(
+                        "Lakebase incidents read returned no rows, falling back to warehouse."
+                    )
             except Exception as error:
                 logger.warning(
                     "Lakebase incidents read failed, falling back to warehouse: %s", error
