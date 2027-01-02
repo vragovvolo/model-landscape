@@ -1019,8 +1019,6 @@ def _compare_numeric_sketches(
 
     ref_is_const = bool(ref_edges[0] == ref_edges[-1])
     cur_is_const = bool(cur_edges[0] == cur_edges[-1])
-    cur_below = 0.0
-    cur_above = 0.0
 
     if ref_is_const and cur_is_const:
         if ref_edges[0] == cur_edges[0]:
@@ -1103,17 +1101,7 @@ def _compare_numeric_sketches(
         0.5 * np.sum(ref_props * np.log2(ref_props / midpoint))
         + 0.5 * np.sum(cur_props * np.log2(cur_props / midpoint))
     )
-    if cur_finite is not None and cur_finite.size > 0:
-        if ref_is_const and not cur_is_const:
-            ks_raw = max(cur_below, cur_above)
-        elif not ref_is_const and not cur_is_const:
-            ref_cdf = np.cumsum(ref_masses / ref_masses.sum())
-            cur_cdf = np.cumsum(cur_masses / cur_masses.sum())
-            ks_raw = float(np.max(np.abs(ref_cdf - cur_cdf)))
-        else:
-            ks_raw = _compute_ks_from_sketches(ref_sketch, cur_sketch)
-    else:
-        ks_raw = _compute_ks_from_sketches(ref_sketch, cur_sketch)
+    ks_raw = _compute_ks_from_sketches(ref_sketch, cur_sketch, cur_raw=cur_finite)
 
     if not all(math.isfinite(v) for v in (psi_raw, kl_raw, js_raw, ks_raw)):
         return None
@@ -1125,30 +1113,247 @@ def _compare_numeric_sketches(
     }
 
 
-def _cdf_limits(sketch: dict[str, Any], x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    edges = np.asarray(sketch["histogram"]["edges"], dtype=float)
-    counts = np.asarray(sketch["histogram"]["counts"], dtype=float)
+def _extract_finite_quantile_pairs(sketch: dict[str, Any]) -> tuple[list[float], list[float]]:
+    quantiles = sketch.get("quantiles")
+    if not isinstance(quantiles, dict):
+        return [], []
+    xs: list[float] = []
+    ys: list[float] = []
+    for label, level in _QUANTILE_LEVELS:
+        raw_val = quantiles.get(label)
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val):
+            xs.append(val)
+            ys.append(float(level))
+    return xs, ys
+
+
+def _cdf_bounds_from_sketch(
+    sketch: dict[str, Any],
+    x: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate finite-sample monotone CDF bounds from histogram and quantiles.
+
+    Returns ``(left_lo, left_hi, right_lo, right_hi)`` bounding ``F(x-)`` and
+    ``F(x)`` at each query point in ``x``.
+    """
+    n_x = x.size
+    zeros = np.zeros(n_x, dtype=float)
+    histogram = sketch.get("histogram") or {}
+    edges = np.asarray(histogram.get("edges", []), dtype=float)
+    counts = np.asarray(histogram.get("counts", []), dtype=float)
+    total = float(counts.sum()) if counts.size > 0 else 0.0
+    if (
+        n_x == 0
+        or edges.size < 2
+        or counts.size == 0
+        or edges.size != counts.size + 1
+        or total <= 0.0
+    ):
+        return zeros, zeros.copy(), zeros.copy(), zeros.copy()
+
     if edges[0] == edges[-1]:
         v = float(edges[0])
-        return (x > v).astype(float), (x >= v).astype(float)
-    cdf = np.concatenate([[0.0], np.cumsum(counts) / float(counts.sum())])
-    if not np.all(np.isfinite(np.diff(edges))):
-        vals = np.interp(0.5 * x, 0.5 * edges, cdf, left=0.0, right=1.0)
+        left = (x > v).astype(float)
+        right = (x >= v).astype(float)
+        return left, left.copy(), right, right.copy()
+
+    raw_count = sketch.get("count")
+    if (
+        isinstance(raw_count, int | np.integer)
+        and not isinstance(raw_count, bool)
+        and int(raw_count) > 0
+    ):
+        n = int(raw_count)
     else:
-        vals = np.interp(x, edges, cdf, left=0.0, right=1.0)
-    return vals, vals
+        n = max(int(round(total)), 1)
+
+    hist_cdf = np.concatenate([[0.0], np.cumsum(counts) / total])
+    # Per-knot bounds: [l_lo, l_hi, r_lo, r_hi] for F(u-) and F(u).
+    knot_bounds: dict[float, list[float]] = {}
+
+    def _tighten(
+        u: float,
+        *,
+        l_lo: float = 0.0,
+        l_hi: float = 1.0,
+        r_lo: float = 0.0,
+        r_hi: float = 1.0,
+    ) -> None:
+        bounds = knot_bounds.get(u)
+        if bounds is None:
+            knot_bounds[u] = [l_lo, l_hi, r_lo, r_hi]
+        else:
+            if l_lo > bounds[0]:
+                bounds[0] = l_lo
+            if l_hi < bounds[1]:
+                bounds[1] = l_hi
+            if r_lo > bounds[2]:
+                bounds[2] = r_lo
+            if r_hi < bounds[3]:
+                bounds[3] = r_hi
+
+    # Exact histogram constraints: bins 0..m-2 are [e_i, e_{i+1}), final bin is [e_{m-1}, e_m].
+    m = edges.size - 1
+    for i in range(m):
+        e = float(edges[i])
+        c = float(hist_cdf[i])
+        _tighten(e, l_lo=c, l_hi=c, r_lo=c, r_hi=1.0)
+    _tighten(
+        float(edges[m]),
+        l_lo=float(hist_cdf[m - 1]),
+        l_hi=1.0,
+        r_lo=1.0,
+        r_hi=1.0,
+    )
+
+    # Exact finite-sample Type-7 quantile constraints (valid for all n >= 1).
+    q_xs, q_ys = _extract_finite_quantile_pairs(sketch)
+    has_quantiles = bool(q_xs)
+    for val, q_level in zip(q_xs, q_ys):
+        h = (n - 1) * q_level
+        k_lo = int(math.floor(h + 1e-12))
+        k_hi = int(math.ceil(h - 1e-12))
+        r_lo_q = min(1.0, max(0.0, (k_lo + 1) / n))
+        l_hi_q = min(1.0, max(0.0, k_hi / n))
+        _tighten(val, l_hi=l_hi_q, r_lo=r_lo_q)
+
+    sorted_xs = sorted(knot_bounds)
+    uniq_x = np.asarray(sorted_xs, dtype=float)
+    n_knots = uniq_x.size
+    knot_llo = np.empty(n_knots, dtype=float)
+    knot_lhi = np.empty(n_knots, dtype=float)
+    knot_rlo = np.empty(n_knots, dtype=float)
+    knot_rhi = np.empty(n_knots, dtype=float)
+    for idx, u in enumerate(sorted_xs):
+        b = knot_bounds[u]
+        knot_llo[idx] = b[0]
+        knot_lhi[idx] = b[1]
+        knot_rlo[idx] = b[2]
+        knot_rhi[idx] = b[3]
+
+    # Monotone forward and backward sweeps across sorted knots.
+    for idx in range(n_knots):
+        if idx > 0 and knot_rlo[idx - 1] > knot_llo[idx]:
+            knot_llo[idx] = knot_rlo[idx - 1]
+        if knot_llo[idx] > knot_rlo[idx]:
+            knot_rlo[idx] = knot_llo[idx]
+    for idx in range(n_knots - 1, -1, -1):
+        if idx < n_knots - 1 and knot_lhi[idx + 1] < knot_rhi[idx]:
+            knot_rhi[idx] = knot_lhi[idx + 1]
+        if knot_rhi[idx] < knot_lhi[idx]:
+            knot_lhi[idx] = knot_rhi[idx]
+
+    knot_lhi = np.maximum(knot_lhi, knot_llo)
+    knot_rhi = np.maximum(knot_rhi, knot_rlo)
+
+    left_lo = np.empty(n_x, dtype=float)
+    left_hi = np.empty(n_x, dtype=float)
+    right_lo = np.empty(n_x, dtype=float)
+    right_hi = np.empty(n_x, dtype=float)
+
+    x_first = float(uniq_x[0])
+    x_last = float(uniq_x[-1])
+    positions = np.searchsorted(uniq_x, x, side="left")
+    for idx in range(n_x):
+        q = float(x[idx])
+        if not math.isfinite(q):
+            if q < 0.0:
+                val = 0.0
+            elif q > 0.0:
+                val = 1.0
+            else:
+                val = float("nan")
+            left_lo[idx] = left_hi[idx] = right_lo[idx] = right_hi[idx] = val
+            continue
+        if q < x_first:
+            left_lo[idx] = left_hi[idx] = right_lo[idx] = right_hi[idx] = 0.0
+            continue
+        if q > x_last:
+            left_lo[idx] = left_hi[idx] = right_lo[idx] = right_hi[idx] = 1.0
+            continue
+        pos = int(positions[idx])
+        if pos < n_knots and q == float(uniq_x[pos]):
+            left_lo[idx] = knot_llo[pos]
+            left_hi[idx] = knot_lhi[pos]
+            right_lo[idx] = knot_rlo[pos]
+            right_hi[idx] = knot_rhi[pos]
+            continue
+        if has_quantiles:
+            lo = float(knot_rlo[pos - 1])
+            hi = max(lo, float(knot_lhi[pos]))
+            left_lo[idx] = right_lo[idx] = lo
+            left_hi[idx] = right_hi[idx] = hi
+            continue
+        # Legacy histogram-only sketch without quantiles: overflow-safe linear CDF interpolation.
+        x0 = float(uniq_x[pos - 1])
+        x1 = float(uniq_x[pos])
+        y0 = float(knot_rlo[pos - 1])
+        y1 = float(knot_lhi[pos])
+        dx = x1 - x0
+        if not math.isfinite(dx):
+            half_x0 = 0.5 * x0
+            half_dx = 0.5 * x1 - half_x0
+            t = (0.5 * q - half_x0) / half_dx if half_dx > 0.0 else 0.0
+        elif dx > 0.0:
+            t = (q - x0) / dx
+        else:
+            t = 0.0
+        t = min(max(t, 0.0), 1.0)
+        val = y0 + t * (y1 - y0)
+        left_lo[idx] = left_hi[idx] = right_lo[idx] = right_hi[idx] = val
+
+    return left_lo, left_hi, right_lo, right_hi
 
 
-def _compute_ks_from_sketches(ref_sketch: dict[str, Any], cur_sketch: dict[str, Any]) -> float:
+def _compute_ks_from_sketches(
+    ref_sketch: dict[str, Any],
+    cur_sketch: dict[str, Any],
+    *,
+    cur_raw: np.ndarray | None = None,
+) -> float:
     ref_edges = np.asarray(ref_sketch["histogram"]["edges"], dtype=float)
     cur_edges = np.asarray(cur_sketch["histogram"]["edges"], dtype=float)
-    knots = np.unique(np.concatenate([ref_edges, cur_edges]))
-    ref_left, ref_right = _cdf_limits(ref_sketch, knots)
-    cur_left, cur_right = _cdf_limits(cur_sketch, knots)
-    dist = max(
-        float(np.max(np.abs(ref_left - cur_left))),
-        float(np.max(np.abs(ref_right - cur_right))),
-    )
+    ref_q_xs, _ = _extract_finite_quantile_pairs(ref_sketch)
+    cur_q_xs, _ = _extract_finite_quantile_pairs(cur_sketch)
+
+    knot_parts: list[np.ndarray] = [ref_edges, cur_edges]
+    if ref_q_xs:
+        knot_parts.append(np.asarray(ref_q_xs, dtype=float))
+    if cur_q_xs:
+        knot_parts.append(np.asarray(cur_q_xs, dtype=float))
+    all_knots = np.concatenate(knot_parts)
+    finite_knots = all_knots[np.isfinite(all_knots)]
+    if finite_knots.size == 0:
+        return 0.0
+    knots = np.unique(finite_knots)
+
+    ref_llo, ref_lhi, ref_rlo, ref_rhi = _cdf_bounds_from_sketch(ref_sketch, knots)
+    cur_finite: np.ndarray | None = None
+    if cur_raw is not None:
+        raw_arr = np.asarray(cur_raw, dtype=float).ravel()
+        cur_finite = raw_arr[np.isfinite(raw_arr)]
+
+    if cur_finite is not None and cur_finite.size > 0:
+        sorted_cur = np.sort(cur_finite)
+        n_cur = float(sorted_cur.size)
+        cur_l = np.searchsorted(sorted_cur, knots, side="left") / n_cur
+        cur_r = np.searchsorted(sorted_cur, knots, side="right") / n_cur
+        cur_llo = cur_lhi = cur_l
+        cur_rlo = cur_rhi = cur_r
+    else:
+        cur_llo, cur_lhi, cur_rlo, cur_rhi = _cdf_bounds_from_sketch(cur_sketch, knots)
+
+    dist_l = float(np.max(np.maximum(0.0, np.maximum(ref_llo - cur_lhi, cur_llo - ref_lhi))))
+    dist_r = float(np.max(np.maximum(0.0, np.maximum(ref_rlo - cur_rhi, cur_rlo - ref_rhi))))
+    dist = max(dist_l, dist_r)
+    if not math.isfinite(dist):
+        return dist
     return min(max(dist, 0.0), 1.0)
 
 

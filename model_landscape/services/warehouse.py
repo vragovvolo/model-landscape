@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_CONNECTIONS = 8
 DEFAULT_SOCKET_TIMEOUT_SECONDS = 120.0
+IDLE_PING_SECONDS = 60.0
+# Databricks SQL Connector enforces a 255-parameter limit per statement.
+MAX_PARAMETERS_PER_STATEMENT = 255
 
 _AUTH_ERROR_PATTERN = re.compile(
     r"\bunauthorized\b"
@@ -250,13 +253,14 @@ class WarehouseConnection:
         self._idle_connections: list[object] = []
         self._active_connections: dict[int, object] = {}
         self._connection_auth_modes: dict[int, str] = {}
+        self._last_used: dict[int, float] = {}
         self._open_count = 0
         self._pool_generation = 0
         self._credentials_provider_verified = False
         self._runtime_state_ready = True
 
     def _ensure_runtime_state(self) -> None:
-        if self.__dict__.get("_runtime_state_ready", False):
+        if self.__dict__.get("_runtime_state_ready", False) and "_last_used" in self.__dict__:
             return
         with WarehouseConnection._init_lock:
             if not self.__dict__.get("_runtime_state_ready", False):
@@ -265,6 +269,8 @@ class WarehouseConnection:
                 if "_conn" not in self.__dict__:
                     self._conn = None
                 self._init_runtime_state()
+            elif "_last_used" not in self.__dict__:
+                self._last_used = {}
 
     def _invalidate_cache(self) -> None:
         self._ensure_runtime_state()
@@ -379,6 +385,7 @@ class WarehouseConnection:
                 ):
                     evicted = self._idle_connections.pop(0)
                     self._connection_auth_modes.pop(id(evicted), None)
+                    self._last_used.pop(id(evicted), None)
                     self._open_count = max(0, self._open_count - 1)
                     self._sync_conn_attr_locked()
 
@@ -401,12 +408,14 @@ class WarehouseConnection:
             conn = self._open_connection(prefer_static_token=prefer_static_token)
             with self._pool_cond:
                 self._active_connections[id(conn)] = conn
+                self._last_used.pop(id(conn), None)
                 auth_mode = self._connection_auth_modes.get(id(conn))
         except BaseException:
             with self._pool_cond:
                 if conn is not None:
                     self._active_connections.pop(id(conn), None)
                     self._connection_auth_modes.pop(id(conn), None)
+                    self._last_used.pop(id(conn), None)
                 self._open_count = max(0, self._open_count - 1)
                 self._pool_cond.notify()
             if conn is not None:
@@ -414,6 +423,11 @@ class WarehouseConnection:
             raise
 
         return conn, generation, auth_mode
+
+    def _pop_last_used(self, conn: object) -> float | None:
+        self._ensure_runtime_state()
+        with self._pool_cond:
+            return self._last_used.pop(id(conn), None)
 
     def _checkin_connection(self, conn: object, generation: int) -> None:
         self._ensure_runtime_state()
@@ -428,9 +442,11 @@ class WarehouseConnection:
                 if removed is not None:
                     self._open_count = max(0, self._open_count - 1)
                 self._connection_auth_modes.pop(id(conn), None)
+                self._last_used.pop(id(conn), None)
                 should_close = True
             else:
                 self._idle_connections.append(conn)
+                self._last_used[id(conn)] = time.monotonic()
                 self._sync_conn_attr_locked()
             self._pool_cond.notify()
         if should_close:
@@ -445,6 +461,7 @@ class WarehouseConnection:
             if removed is not None:
                 self._open_count = max(0, self._open_count - 1)
             self._connection_auth_modes.pop(id(conn), None)
+            self._last_used.pop(id(conn), None)
             if self._conn is conn:
                 self._sync_conn_attr_locked()
             self._pool_cond.notify()
@@ -461,6 +478,7 @@ class WarehouseConnection:
                 conn = self._idle_connections.pop()
                 self._open_count = max(0, self._open_count - 1)
                 self._connection_auth_modes.pop(id(conn), None)
+                self._last_used.pop(id(conn), None)
                 if id(conn) not in seen_ids:
                     seen_ids.add(id(conn))
                     to_close.append(conn)
@@ -472,8 +490,11 @@ class WarehouseConnection:
                 and id(legacy_conn) not in self._active_connections
             ):
                 self._connection_auth_modes.pop(id(legacy_conn), None)
+                self._last_used.pop(id(legacy_conn), None)
                 seen_ids.add(id(legacy_conn))
                 to_close.append(legacy_conn)
+            if not self._active_connections:
+                self._last_used.clear()
             self._pool_cond.notify_all()
         for conn in to_close:
             _close_raw_connection(conn)
@@ -499,6 +520,7 @@ class WarehouseConnection:
             prefer_static_token=prefer_static_token,
         )
         try:
+            self._pop_last_used(conn)
             with conn.cursor() as cursor:
                 result = fn(cursor)
         except BaseException:
@@ -574,8 +596,9 @@ class WarehouseConnection:
 
         A failed INSERT/MERGE/UPDATE may already have been applied on the
         warehouse before the client saw the error, so replaying it could
-        duplicate rows. Failures to open a connection or cursor are retried
-        because the statement has not been sent yet.
+        duplicate rows. Failures to open a connection, verify an aged idle
+        session, or create a cursor are retried because the write statement
+        has not been sent yet.
         """
         self._ensure_runtime_state()
         if self._uses_custom_get_connection():
@@ -586,6 +609,11 @@ class WarehouseConnection:
         auth_mode: str | None = None
         try:
             conn, generation, auth_mode = self._checkout_connection(force_new=False)
+            last_used = self._pop_last_used(conn)
+            if last_used is not None and (time.monotonic() - last_used) >= IDLE_PING_SECONDS:
+                with conn.cursor() as ping_cursor:
+                    ping_cursor.execute("SELECT 1")
+                    ping_cursor.fetchall()
             cursor_cm = conn.cursor()
         except TimeoutError:
             if conn is not None:
@@ -714,9 +742,22 @@ class WarehouseConnection:
     def execute_batch(self, insert_template: str, rows: list[tuple], batch_size: int = 200) -> None:
         if not rows:
             return
+        effective_row_cap = max(int(batch_size), 1)
         try:
-            for index in range(0, len(rows), batch_size):
-                batch = rows[index : index + batch_size]
+            index = 0
+            total_rows = len(rows)
+            while index < total_rows:
+                batch: list[tuple] = []
+                param_count = 0
+                while index < total_rows and len(batch) < effective_row_cap:
+                    row = rows[index]
+                    row_params = len(row)
+                    if batch and param_count + row_params > MAX_PARAMETERS_PER_STATEMENT:
+                        break
+                    batch.append(row)
+                    param_count += row_params
+                    index += 1
+
                 param_dict: dict[str, object] = {}
                 placeholders: list[str] = []
                 for row_index, row in enumerate(batch):

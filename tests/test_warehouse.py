@@ -14,6 +14,8 @@ from model_landscape.services import warehouse as warehouse_module
 from model_landscape.services.user_auth import UserWarehouseConnection
 from model_landscape.services.warehouse import (
     DEFAULT_SOCKET_TIMEOUT_SECONDS,
+    IDLE_PING_SECONDS,
+    MAX_PARAMETERS_PER_STATEMENT,
     WarehouseConnection,
     close_all_warehouses,
     get_warehouse,
@@ -1190,3 +1192,274 @@ def test_find_sql_placeholders_and_resolve_params_handle_nested_block_comments()
         wh._resolve_params("SELECT /* outer /* inner */ %s still comment */", (1,))
     with pytest.raises(ValueError, match="Parameter count mismatch"):
         wh._resolve_params(nested, ())
+
+
+def test_write_recovers_from_expired_idle_sessions_without_replaying_write(monkeypatch) -> None:
+    monkeypatch.setattr(warehouse_module, "IDLE_PING_SECONDS", 0.0)
+    opened: list[_TrackedConnection] = []
+
+    def fake_connect(*, server_hostname, http_path, access_token=None, **kwargs):
+        conn = _TrackedConnection(conn_id=len(opened) + 1)
+        opened.append(conn)
+        return conn
+
+    _install_fake_databricks(monkeypatch, connect_fn=fake_connect)
+    wh = WarehouseConnection(
+        warehouse_id="wh-expired-idle",
+        host="ws.cloud.databricks.com",
+        max_connections=3,
+        socket_timeout=5.0,
+    )
+
+    # Seed 3 idle sessions in the pool at capacity.
+    checked_out = [wh._checkout_connection() for _ in range(3)]
+    for conn, gen, _mode in checked_out:
+        wh._checkin_connection(conn, gen)
+    assert len(opened) == 3
+    assert len(wh._idle_connections) == 3
+
+    def expire_all_idle() -> None:
+        for idle_conn in wh._idle_connections:
+            assert isinstance(idle_conn, _TrackedConnection)
+            idle_conn.fail_execute_count = 10
+            idle_conn.fail_error_message = "INVALID_STATE: Invalid SessionHandle"
+
+    expire_all_idle()
+    wh.execute("INSERT INTO t VALUES (1)")
+    assert opened[2].closed is True
+    assert opened[2].statements == [("SELECT 1", None)]
+    assert opened[3].statements == [("INSERT INTO t VALUES (1)", None)]
+
+    expire_all_idle()
+    wh.execute_params("INSERT INTO t VALUES (%s)", (2,))
+    assert opened[3].closed is True
+    assert opened[3].statements[-1] == ("SELECT 1", None)
+    assert opened[4].statements == [("INSERT INTO t VALUES (:p0)", {"p0": 2})]
+
+    expire_all_idle()
+    wh.execute("INSERT INTO t VALUES (3)")
+    assert opened[4].closed is True
+    assert opened[4].statements[-1] == ("SELECT 1", None)
+    assert opened[5].statements == [("INSERT INTO t VALUES (3)", None)]
+
+    expire_all_idle()
+    wh.execute_params("INSERT INTO t VALUES (%s, %s)", (4, "four"))
+    assert opened[5].closed is True
+    assert opened[5].statements[-1] == ("SELECT 1", None)
+    assert opened[6].statements == [("INSERT INTO t VALUES (:p0, :p1)", {"p0": 4, "p1": "four"})]
+
+    all_statements = [stmt for conn in opened for stmt in conn.statements]
+    expected_writes = [
+        ("INSERT INTO t VALUES (1)", None),
+        ("INSERT INTO t VALUES (:p0)", {"p0": 2}),
+        ("INSERT INTO t VALUES (3)", None),
+        ("INSERT INTO t VALUES (:p0, :p1)", {"p0": 4, "p1": "four"}),
+    ]
+    for expected in expected_writes:
+        assert [stmt for stmt in all_statements if stmt[0] == expected[0]] == [expected]
+
+    wh.close()
+    assert wh._last_used == {}
+    assert wh._open_count == 0
+    assert all(conn.closed for conn in opened)
+
+
+def test_idle_ping_skips_fresh_and_recently_used_connections(monkeypatch) -> None:
+    # Ensure instances built with object.__new__ initialize _last_used safely.
+    bare = WarehouseConnection.__new__(WarehouseConnection)
+    bare._ensure_runtime_state()
+    assert bare._last_used == {}
+
+    now = [1000.0]
+    monkeypatch.setattr(warehouse_module.time, "monotonic", lambda: now[0])
+    opened: list[_TrackedConnection] = []
+
+    def fake_connect(*, server_hostname, http_path, access_token=None, **kwargs):
+        conn = _TrackedConnection(conn_id=len(opened) + 1)
+        opened.append(conn)
+        return conn
+
+    _install_fake_databricks(monkeypatch, connect_fn=fake_connect)
+    wh = WarehouseConnection(
+        warehouse_id="wh-ping-age",
+        host="ws.cloud.databricks.com",
+        max_connections=2,
+        socket_timeout=5.0,
+    )
+
+    # Fresh connection: no SELECT 1 ping.
+    wh.execute("INSERT INTO t VALUES (1)")
+    assert len(opened) == 1
+    assert opened[0].statements == [("INSERT INTO t VALUES (1)", None)]
+
+    # Recently used idle connection (< IDLE_PING_SECONDS): no SELECT 1 ping.
+    now[0] += IDLE_PING_SECONDS - 1.0
+    wh.execute_params("INSERT INTO t VALUES (%s)", (2,))
+    assert len(opened) == 1
+    assert [sql for sql, _ in opened[0].statements] == [
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (:p0)",
+    ]
+
+    # Aged live idle connection (>= IDLE_PING_SECONDS): pings SELECT 1 and reuses session.
+    now[0] += IDLE_PING_SECONDS
+    wh.execute("INSERT INTO t VALUES (3)")
+    assert len(opened) == 1
+    assert [sql for sql, _ in opened[0].statements] == [
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (:p0)",
+        "SELECT 1",
+        "INSERT INTO t VALUES (3)",
+    ]
+
+    # Aged expired idle connection: ping fails, discards session, writes once on fresh session.
+    now[0] += IDLE_PING_SECONDS + 5.0
+    opened[0].fail_execute_count = 10
+    opened[0].fail_error_message = "INVALID_STATE: Invalid SessionHandle"
+    wh.execute("INSERT INTO t VALUES (4)")
+    assert len(opened) == 2
+    assert opened[0].closed is True
+    assert opened[0].statements[-1] == ("SELECT 1", None)
+    assert opened[1].statements == [("INSERT INTO t VALUES (4)", None)]
+
+    wh.close()
+    assert wh._last_used == {}
+    assert wh._open_count == 0
+    assert opened[1].closed is True
+
+
+def test_execute_batch_respects_255_parameter_cap(monkeypatch) -> None:
+    opened: list[_TrackedConnection] = []
+
+    def fake_connect(*, server_hostname, http_path, access_token=None, **kwargs):
+        conn = _TrackedConnection(conn_id=len(opened) + 1)
+        opened.append(conn)
+        return conn
+
+    _install_fake_databricks(monkeypatch, connect_fn=fake_connect)
+    wh = WarehouseConnection(
+        warehouse_id="wh-batch-cap",
+        host="ws.cloud.databricks.com",
+    )
+
+    # Wide table: 19 columns, 50 rows, default batch_size=200 -> 13 rows/stmt (247 params).
+    wide_rows = [tuple(f"r{r}_c{c}" for c in range(19)) for r in range(50)]
+    wh.execute_batch("INSERT INTO wide VALUES", wide_rows)
+    stmts = list(opened[0].statements)
+    assert len(stmts) == 4
+    wide_param_counts = [len(params) for _, params in stmts]
+    wide_row_counts = [len({key.split("_")[0] for key in params}) for _, params in stmts]
+    assert wide_row_counts == [13, 13, 13, 11]
+    assert wide_param_counts == [247, 247, 247, 209]
+    assert all(count <= MAX_PARAMETERS_PER_STATEMENT for count in wide_param_counts)
+
+    # Medium table: 10 columns, 60 rows, batch_size=200 -> 25 rows/stmt (250 params).
+    opened[0].statements.clear()
+    med_rows = [tuple(range(r * 10, (r + 1) * 10)) for r in range(60)]
+    wh.execute_batch("INSERT INTO med VALUES", med_rows, batch_size=200)
+    stmts = list(opened[0].statements)
+    assert len(stmts) == 3
+    med_param_counts = [len(params) for _, params in stmts]
+    med_row_counts = [len({key.split("_")[0] for key in params}) for _, params in stmts]
+    assert med_row_counts == [25, 25, 10]
+    assert med_param_counts == [250, 250, 100]
+    assert all(count <= MAX_PARAMETERS_PER_STATEMENT for count in med_param_counts)
+
+    # Explicit smaller batch_size: 5 columns, 25 rows, batch_size=10 -> 10 rows/stmt (50 params).
+    opened[0].statements.clear()
+    small_rows = [tuple(range(5)) for _ in range(25)]
+    wh.execute_batch("INSERT INTO small VALUES", small_rows, batch_size=10)
+    stmts = list(opened[0].statements)
+    assert len(stmts) == 3
+    small_param_counts = [len(params) for _, params in stmts]
+    small_row_counts = [len({key.split("_")[0] for key in params}) for _, params in stmts]
+    assert small_row_counts == [10, 10, 5]
+    assert small_param_counts == [50, 50, 25]
+
+    # Single row exceeding 255 columns still executes once without looping infinitely.
+    opened[0].statements.clear()
+    oversized_row = tuple(range(MAX_PARAMETERS_PER_STATEMENT + 45))
+    wh.execute_batch("INSERT INTO ultrawide VALUES", [oversized_row])
+    stmts = list(opened[0].statements)
+    assert len(stmts) == 1
+    assert len(stmts[0][1]) == MAX_PARAMETERS_PER_STATEMENT + 45
+
+    # Empty tuples, batch_size=0, and variable-width rows are handled cleanly.
+    opened[0].statements.clear()
+    wh.execute_batch("INSERT INTO empty_cols VALUES", [(), ()])
+    assert opened[0].statements == [("INSERT INTO empty_cols VALUES (), ()", {})]
+
+    opened[0].statements.clear()
+    wh.execute_batch("INSERT INTO zero_cap VALUES", [(1,), (2,), (3,)], batch_size=0)
+    assert [len(params) for _, params in opened[0].statements] == [1, 1, 1]
+
+    opened[0].statements.clear()
+    variable_rows = [
+        tuple(range(150)),
+        tuple(range(100)),
+        tuple(range(10)),
+        tuple(range(250)),
+    ]
+    wh.execute_batch("INSERT INTO var_width VALUES", variable_rows, batch_size=200)
+    var_param_counts = [len(params) for _, params in opened[0].statements]
+    assert var_param_counts == [250, 10, 250]
+    assert all(count <= MAX_PARAMETERS_PER_STATEMENT for count in var_param_counts)
+
+    wh.close()
+
+
+def test_idle_ping_base_exception_discards_connection_without_running_write(monkeypatch) -> None:
+    class _PingCancelled(BaseException):
+        pass
+
+    now = [1000.0]
+    monkeypatch.setattr(warehouse_module.time, "monotonic", lambda: now[0])
+    opened: list[_TrackedConnection] = []
+
+    def fake_connect(*, server_hostname, http_path, access_token=None, **kwargs):
+        conn = _TrackedConnection(conn_id=len(opened) + 1)
+        opened.append(conn)
+        return conn
+
+    _install_fake_databricks(monkeypatch, connect_fn=fake_connect)
+    wh = WarehouseConnection(
+        warehouse_id="wh-ping-cancel",
+        host="ws.cloud.databricks.com",
+        max_connections=1,
+        socket_timeout=5.0,
+    )
+
+    # Active read clears _last_used while checked out, then records it on checkin.
+    observed_last_used_during_read: list[dict[int, float]] = []
+
+    def read_hook(_cursor, _sql, _params) -> None:
+        observed_last_used_during_read.append(dict(wh._last_used))
+
+    wh.query("SELECT 1")
+    opened[0].execute_hook = read_hook
+    wh.query("SELECT 2")
+    assert observed_last_used_during_read == [{}]
+    assert id(opened[0]) in wh._last_used
+
+    def cancel_on_ping(_cursor, sql, _params) -> None:
+        if sql == "SELECT 1":
+            raise _PingCancelled("cancelled during ping")
+
+    opened[0].execute_hook = cancel_on_ping
+    now[0] += IDLE_PING_SECONDS + 1.0
+
+    write_calls: list[str] = []
+    with pytest.raises(_PingCancelled, match="cancelled during ping"):
+        wh._run_once(lambda _cursor: write_calls.append("ran"))
+
+    assert write_calls == []
+    assert opened[0].closed is True
+    assert wh._open_count == 0
+    assert wh._active_connections == {}
+    assert wh._last_used == {}
+
+    # Pool slot was released, so a subsequent write opens a fresh session and succeeds.
+    wh.execute("INSERT INTO t VALUES (9)")
+    assert len(opened) == 2
+    assert opened[1].statements == [("INSERT INTO t VALUES (9)", None)]
+    wh.close()
