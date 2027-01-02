@@ -50,6 +50,9 @@ def runtime_state_migration_columns() -> dict[str, str]:
         "last_run_completed_at": "TIMESTAMP",
         "backoff_until": "TIMESTAMP",
         "consecutive_failures": "INT",
+        "owner_run_id": "STRING",
+        "owner_revision": "BIGINT",
+        "lease_expires_at": "TIMESTAMP",
     }
 
 
@@ -559,7 +562,10 @@ def ddl(table_names: TableNames) -> dict[str, str]:
                 last_run_started_at TIMESTAMP,
                 last_run_completed_at TIMESTAMP,
                 backoff_until TIMESTAMP,
-                consecutive_failures INT
+                consecutive_failures INT,
+                owner_run_id STRING,
+                owner_revision BIGINT,
+                lease_expires_at TIMESTAMP
             ) USING DELTA
         """.strip(),
     }

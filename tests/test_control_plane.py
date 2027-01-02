@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -60,6 +61,8 @@ class FakeWarehouse:
         self.latest_published_generation = "published-1"
         self.comparison_window_rows: list[dict[str, object]] = []
         self.drift_window_rows: list[dict[str, object]] = []
+        self._tracked_refresh_runs: dict[str, dict[str, object]] = {}
+        self._tracked_runtime_states: dict[str, dict[str, object]] = {}
         self.monitor_row = {
             "model_key": "payments_risk_v1",
             "display_name": "Payments Risk",
@@ -179,6 +182,146 @@ class FakeWarehouse:
                 "created_by": params[33],
                 "status": params[34],
             }
+        elif "INSERT INTO" in sql and "refresh_runs" in sql:
+            run_id = str(params[0])
+            self._tracked_refresh_runs[run_id] = {
+                "run_id": run_id,
+                "model_key": params[1],
+                "status": params[5],
+                "generation_id": params[20] if len(params) > 20 else "",
+                "published_at": None,
+                "error_message": params[19] if len(params) > 19 else "",
+            }
+        elif "UPDATE" in sql and "refresh_runs" in sql and "AND status = 'running'" in sql:
+            run_id = str(params[-1])
+            existing = self._tracked_refresh_runs.get(run_id)
+            if existing is not None and str(existing.get("status") or "") == "running":
+                existing["status"] = params[0]
+                existing["error_message"] = params[12]
+                existing["generation_id"] = params[13]
+                existing["published_at"] = params[14]
+        elif (
+            "UPDATE" in sql
+            and "monitor_runtime_state" in sql
+            and "owner_run_id = ''" in sql
+            and "lease_expires_at = CAST(NULL AS TIMESTAMP)" in sql
+        ):
+            model_key = str(params[0])
+            existing = self._tracked_runtime_states.get(model_key)
+            if existing is not None and str(existing.get("owner_run_id") or "") == str(params[1]):
+                current_rev = int(existing.get("owner_revision") or 0)
+                if len(params) == 2 or current_rev <= int(params[2]):
+                    existing["owner_run_id"] = ""
+                    existing["owner_revision"] = current_rev + 1
+                    existing["lease_expires_at"] = None
+        elif "UPDATE" in sql and "monitor_runtime_state" in sql and "bootstrap_status = %s" in sql:
+            model_key = str(params[12])
+            existing = self._tracked_runtime_states.get(model_key)
+            if existing is not None:
+                cur_owner = str(existing.get("owner_run_id") or "")
+                cur_rev = existing.get("owner_revision")
+                if len(params) == 15:
+                    allowed = (
+                        cur_owner == str(params[13])
+                        and cur_rev is not None
+                        and int(cur_rev) == int(params[14])
+                    )
+                else:
+                    allowed = cur_owner == str(params[13]) or not cur_owner
+                if allowed:
+                    existing.update(
+                        {
+                            "bootstrap_status": params[0],
+                            "last_drift_refresh_at": params[1],
+                            "last_performance_refresh_at": params[2],
+                            "next_drift_due_at": params[3],
+                            "next_performance_due_at": params[4],
+                            "last_label_watermark": params[5],
+                            "last_run_status": params[6],
+                            "last_run_error": params[7],
+                            "last_run_started_at": params[8],
+                            "last_run_completed_at": params[9],
+                            "backoff_until": params[10],
+                            "consecutive_failures": params[11],
+                        }
+                    )
+        elif "MERGE INTO" in sql and "monitor_runtime_state" in sql:
+            model_key = str(params[0])
+            if "COALESCE(target.owner_revision, 0) + 1" in sql:
+                run_id = str(params[1])
+                expires_iso = str(params[2])
+                now_iso = str(params[3])
+                existing = self._tracked_runtime_states.get(model_key)
+                if existing is None:
+                    self._tracked_runtime_states[model_key] = {
+                        "model_key": model_key,
+                        "bootstrap_status": "pending",
+                        "last_drift_refresh_at": None,
+                        "last_performance_refresh_at": None,
+                        "next_drift_due_at": None,
+                        "next_performance_due_at": None,
+                        "last_label_watermark": "",
+                        "last_run_status": "",
+                        "last_run_error": "",
+                        "last_run_started_at": None,
+                        "last_run_completed_at": None,
+                        "backoff_until": None,
+                        "consecutive_failures": 0,
+                        "owner_run_id": run_id,
+                        "owner_revision": 1,
+                        "lease_expires_at": expires_iso,
+                    }
+                else:
+                    cur_owner = str(existing.get("owner_run_id") or "").strip()
+                    cur_exp = existing.get("lease_expires_at")
+                    can_acquire = (
+                        not cur_owner
+                        or cur_owner == run_id
+                        or cur_exp is None
+                        or str(cur_exp) <= now_iso
+                    )
+                    if can_acquire:
+                        existing["owner_run_id"] = run_id
+                        existing["owner_revision"] = int(existing.get("owner_revision") or 0) + 1
+                        existing["lease_expires_at"] = expires_iso
+            else:
+                existing = self._tracked_runtime_states.get(model_key)
+                if existing is None:
+                    self._tracked_runtime_states[model_key] = {
+                        "model_key": model_key,
+                        "bootstrap_status": params[1],
+                        "last_drift_refresh_at": params[2],
+                        "last_performance_refresh_at": params[3],
+                        "next_drift_due_at": params[4],
+                        "next_performance_due_at": params[5],
+                        "last_label_watermark": params[6],
+                        "last_run_status": params[7],
+                        "last_run_error": params[8],
+                        "last_run_started_at": params[9],
+                        "last_run_completed_at": params[10],
+                        "backoff_until": params[11],
+                        "consecutive_failures": params[12],
+                        "owner_run_id": None,
+                        "owner_revision": None,
+                        "lease_expires_at": None,
+                    }
+                else:
+                    existing.update(
+                        {
+                            "bootstrap_status": params[1],
+                            "last_drift_refresh_at": params[2],
+                            "last_performance_refresh_at": params[3],
+                            "next_drift_due_at": params[4],
+                            "next_performance_due_at": params[5],
+                            "last_label_watermark": params[6],
+                            "last_run_status": params[7],
+                            "last_run_error": params[8],
+                            "last_run_started_at": params[9],
+                            "last_run_completed_at": params[10],
+                            "backoff_until": params[11],
+                            "consecutive_failures": params[12],
+                        }
+                    )
 
     def execute_atomic_params(self, sql: str, params: tuple) -> None:
         if self.fail_atomic_delete:
@@ -309,11 +452,45 @@ class FakeWarehouse:
             return pd.DataFrame([{"amount": 1.25, "segment": 0.0}])
         if (
             "FROM model_observability.control_plane.refresh_runs" in sql
+            and "SELECT run_id, status, generation_id, published_at, error_message" in sql
+        ):
+            run_id = str(params[0]) if params else ""
+            row = self._tracked_refresh_runs.get(run_id)
+            if row is None:
+                return pd.DataFrame(
+                    columns=["run_id", "status", "generation_id", "published_at", "error_message"]
+                )
+            return pd.DataFrame([row])
+        if (
+            "FROM model_observability.control_plane.refresh_runs" in sql
             and "SELECT generation_id" in sql
         ):
             if not self.latest_published_generation:
                 return pd.DataFrame(columns=["generation_id"])
             return pd.DataFrame([{"generation_id": self.latest_published_generation}])
+        if "FROM model_observability.control_plane.monitor_runtime_state" in sql:
+            if "AS lease_active" in sql and len(params) >= 2:
+                now_iso = str(params[0])
+                row = self._tracked_runtime_states.get(str(params[1]))
+                if row is None:
+                    return pd.DataFrame(columns=["owner_run_id", "owner_revision", "lease_active"])
+                cur_exp = row.get("lease_expires_at")
+                is_active = 1 if (cur_exp is not None and str(cur_exp) > now_iso) else 0
+                return pd.DataFrame(
+                    [
+                        {
+                            "owner_run_id": row.get("owner_run_id"),
+                            "owner_revision": row.get("owner_revision"),
+                            "lease_active": is_active,
+                        }
+                    ]
+                )
+            rows = [
+                self._tracked_runtime_states[str(key)]
+                for key in params
+                if str(key) in self._tracked_runtime_states
+            ]
+            return pd.DataFrame(rows)
         if "FROM model_observability.control_plane.comparison_windows" in sql:
             return pd.DataFrame(self.comparison_window_rows)
         if (
@@ -1688,8 +1865,15 @@ def test_complete_refresh_run_can_publish_generation_metadata() -> None:
     repository = ControlPlaneRepository(
         warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
     )
+    repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="backfill",
+        scope="bootstrap",
+        run_id="run-1",
+    )
 
-    repository.complete_refresh_run(
+    confirmed = repository.complete_refresh_run(
         "run-1",
         status="completed",
         window_count=2,
@@ -1701,6 +1885,7 @@ def test_complete_refresh_run_can_publish_generation_metadata() -> None:
         publish=True,
     )
 
+    assert confirmed is True
     sql, params = warehouse.executed_params[-1]
     assert "generation_id = %s" in sql
     assert "published_at = CAST(%s AS TIMESTAMP)" in sql
@@ -4170,21 +4355,57 @@ def test_staged_writes_do_not_sync_read_model_until_complete_refresh_run_publish
         performance_rows=[],
         incident_rows=[],
     )
+    failed_run_id = repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="backfill",
+        scope="bootstrap",
+        run_id="gen-failed",
+    )
+    published_run_id = repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="backfill",
+        scope="bootstrap",
+        run_id="gen-staged",
+    )
 
     repository.replace_all_refresh_results(
-        "payments_risk_v1", empty_result, source_run_id="gen-staged"
+        "payments_risk_v1", empty_result, source_run_id=published_run_id
     )
-    repository.append_refresh_result("payments_risk_v1", empty_result, source_run_id="gen-staged")
+    repository.append_refresh_result(
+        "payments_risk_v1", empty_result, source_run_id=published_run_id
+    )
     assert read_model.synced == []
 
-    repository.complete_refresh_run("gen-staged", status="failed", error_message="boom")
+    failed_confirmed = repository.complete_refresh_run(
+        failed_run_id,
+        status="failed",
+        error_message="boom",
+    )
+    assert failed_confirmed is True
     assert read_model.synced == []
 
-    repository.complete_refresh_run(
-        "gen-staged",
-        status="completed",
-        generation_id="gen-staged",
-        publish=True,
+    # Publishing an already-failed run must not confirm or sync.
+    assert (
+        repository.complete_refresh_run(
+            failed_run_id,
+            status="completed",
+            generation_id=failed_run_id,
+            publish=True,
+        )
+        is False
+    )
+    assert read_model.synced == []
+
+    assert (
+        repository.complete_refresh_run(
+            published_run_id,
+            status="completed",
+            generation_id=published_run_id,
+            publish=True,
+        )
+        is True
     )
     assert len(read_model.synced) == 1
 
@@ -4199,19 +4420,31 @@ def test_complete_refresh_run_isolates_read_model_sync_failure() -> None:
         warehouse=warehouse,
         table_names=TableNames("model_observability", "control_plane"),
     )
+    sync_attempts = 0
 
     def _boom() -> None:
+        nonlocal sync_attempts
+        sync_attempts += 1
         raise RuntimeError("lakebase connection reset")
 
     repository._sync_read_model = _boom  # type: ignore[method-assign]
+    repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="backfill",
+        scope="bootstrap",
+        run_id="run-1",
+    )
 
-    repository.complete_refresh_run(
+    confirmed = repository.complete_refresh_run(
         "run-1",
         status="completed",
         generation_id="run-1",
         publish=True,
     )
 
+    assert confirmed is True
+    assert sync_attempts == 1
     sql, params = warehouse.executed_params[-1]
     _assert_valid_sql_params(sql, params)
     assert "UPDATE model_observability.control_plane.refresh_runs" in sql
@@ -4524,8 +4757,6 @@ def test_refresh_runner_persists_stage_timings_through_control_plane_to_diagnost
                 return pd.DataFrame(
                     [self.refresh_runs[run_id] for run_id in reversed(self.run_order)]
                 )
-            if "FROM model_observability.control_plane.monitor_runtime_state" in sql:
-                return pd.DataFrame()
             if "FROM model_observability.control_plane.daily_quality_profiles" in sql:
                 return pd.DataFrame()
             routed = self._route_source_query(sql)
@@ -4577,3 +4808,960 @@ def test_refresh_runner_persists_stage_timings_through_control_plane_to_diagnost
     assert diagnostics["summary"]["median_duration_ms"] == 6000
     assert diagnostics["summary"]["dominant_bottleneck"] == "Daily Profiles Bound"
     assert diagnostics["recent_runs"][0]["bottleneck_category"] == "daily_profiles_bound"
+
+
+class _SQLiteWarehouse(FakeWarehouse):
+    """Real SQLite-backed warehouse test double for refresh_runs and monitor_runtime_state."""
+
+    def __init__(self, *, allow_duplicate_runtime_rows: bool = False) -> None:
+        super().__init__()
+        self._lock = Lock()
+        self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self.conn.execute(
+            """
+            CREATE TABLE refresh_runs (
+                run_id TEXT PRIMARY KEY,
+                model_key TEXT,
+                requested_mode TEXT,
+                run_kind TEXT,
+                scope TEXT,
+                status TEXT,
+                started_at TEXT,
+                scheduled_at TEXT,
+                completed_at TEXT,
+                window_count INTEGER,
+                data_min_date TEXT,
+                data_max_date TEXT,
+                range_start TEXT,
+                range_end TEXT,
+                drift_row_count INTEGER,
+                quality_row_count INTEGER,
+                performance_row_count INTEGER,
+                incident_row_count INTEGER,
+                rows_scanned INTEGER,
+                label_rows_scanned INTEGER,
+                source_metadata_ms INTEGER,
+                daily_profiles_ms INTEGER,
+                derivation_ms INTEGER,
+                persistence_ms INTEGER,
+                total_duration_ms INTEGER,
+                error_message TEXT,
+                generation_id TEXT,
+                published_at TEXT
+            )
+            """
+        )
+        key_constraint = "" if allow_duplicate_runtime_rows else " PRIMARY KEY"
+        self.conn.execute(
+            f"""
+            CREATE TABLE monitor_runtime_state (
+                model_key TEXT{key_constraint},
+                bootstrap_status TEXT,
+                last_drift_refresh_at TEXT,
+                last_performance_refresh_at TEXT,
+                next_drift_due_at TEXT,
+                next_performance_due_at TEXT,
+                last_label_watermark TEXT,
+                last_run_status TEXT,
+                last_run_error TEXT,
+                last_run_started_at TEXT,
+                last_run_completed_at TEXT,
+                backoff_until TEXT,
+                consecutive_failures INTEGER,
+                owner_run_id TEXT,
+                owner_revision INTEGER,
+                lease_expires_at TEXT
+            )
+            """
+        )
+        self.conn.commit()
+
+    def _translate_to_sqlite(self, sql: str) -> str:
+        translated = sql.replace("model_observability.control_plane.", "")
+        translated = re.sub(r"CAST\(\s*NULL\s+AS\s+[A-Z]+\s*\)", "NULL", translated)
+        translated = re.sub(r"CAST\(\s*%s\s+AS\s+(?:TIMESTAMP|DATE)\s*\)", "?", translated)
+        translated = re.sub(r"CAST\(\s*%s\s+AS\s+BIGINT\s*\)", "CAST(? AS INTEGER)", translated)
+        translated = re.sub(r"CAST\(\s*%s\s+AS\s+STRING\s*\)", "CAST(? AS TEXT)", translated)
+        return translated.replace("%s", "?")
+
+    def execute_params(self, sql: str, params: tuple) -> None:
+        _assert_valid_sql_params(sql, params)
+        self.executed_params.append((sql, params))
+        if "model_observability.control_plane.refresh_runs" in sql:
+            sqlite_sql = self._translate_to_sqlite(sql)
+            with self._lock:
+                self.conn.execute(sqlite_sql, params)
+                self.conn.commit()
+            return
+        if "model_observability.control_plane.monitor_runtime_state" in sql:
+            with self._lock:
+                if "MERGE INTO" in sql:
+                    if "COALESCE(target.owner_revision, 0) + 1" in sql:
+                        model_key, run_id, expires_iso, now_iso = params
+                        exists = self.conn.execute(
+                            "SELECT 1 FROM monitor_runtime_state WHERE model_key = ?",
+                            (model_key,),
+                        ).fetchone()
+                        if exists is not None:
+                            self.conn.execute(
+                                """
+                                UPDATE monitor_runtime_state
+                                SET
+                                    owner_run_id = ?,
+                                    owner_revision = COALESCE(owner_revision, 0) + 1,
+                                    lease_expires_at = ?
+                                WHERE model_key = ?
+                                  AND (
+                                      owner_run_id IS NULL
+                                      OR owner_run_id = ''
+                                      OR owner_run_id = ?
+                                      OR lease_expires_at IS NULL
+                                      OR lease_expires_at <= ?
+                                  )
+                                """,
+                                (run_id, expires_iso, model_key, run_id, now_iso),
+                            )
+                        else:
+                            self.conn.execute(
+                                """
+                                INSERT INTO monitor_runtime_state (
+                                    model_key,
+                                    bootstrap_status,
+                                    consecutive_failures,
+                                    owner_run_id,
+                                    owner_revision,
+                                    lease_expires_at
+                                ) VALUES (?, 'pending', 0, ?, 1, ?)
+                                """,
+                                (model_key, run_id, expires_iso),
+                            )
+                    else:
+                        exists = self.conn.execute(
+                            "SELECT 1 FROM monitor_runtime_state WHERE model_key = ?",
+                            (params[0],),
+                        ).fetchone()
+                        if exists is not None:
+                            self.conn.execute(
+                                """
+                                UPDATE monitor_runtime_state
+                                SET
+                                    bootstrap_status = ?,
+                                    last_drift_refresh_at = ?,
+                                    last_performance_refresh_at = ?,
+                                    next_drift_due_at = ?,
+                                    next_performance_due_at = ?,
+                                    last_label_watermark = ?,
+                                    last_run_status = ?,
+                                    last_run_error = ?,
+                                    last_run_started_at = ?,
+                                    last_run_completed_at = ?,
+                                    backoff_until = ?,
+                                    consecutive_failures = ?
+                                WHERE model_key = ?
+                                """,
+                                (*params[1:13], params[0]),
+                            )
+                        else:
+                            self.conn.execute(
+                                """
+                                INSERT INTO monitor_runtime_state (
+                                    model_key, bootstrap_status,
+                                    last_drift_refresh_at, last_performance_refresh_at,
+                                    next_drift_due_at, next_performance_due_at,
+                                    last_label_watermark, last_run_status, last_run_error,
+                                    last_run_started_at, last_run_completed_at,
+                                    backoff_until, consecutive_failures
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                params[:13],
+                            )
+                else:
+                    sqlite_sql = self._translate_to_sqlite(sql)
+                    self.conn.execute(sqlite_sql, params)
+                self.conn.commit()
+            return
+        super().execute_params(sql, params)
+
+    def query_params(self, sql: str, params: tuple) -> pd.DataFrame:
+        _assert_valid_sql_params(sql, params)
+        self.query_param_calls.append((sql, params))
+        if (
+            "FROM model_observability.control_plane.refresh_runs" in sql
+            or "FROM model_observability.control_plane.monitor_runtime_state" in sql
+        ):
+            sqlite_sql = self._translate_to_sqlite(sql)
+            with self._lock:
+                cursor = self.conn.execute(sqlite_sql, params)
+                columns = [desc[0] for desc in cursor.description] if cursor.description else []
+                rows = cursor.fetchall()
+            return pd.DataFrame(rows, columns=columns)
+        return super().query_params(sql, params)
+
+
+def test_complete_refresh_run_sqlite_verified_publication_and_race_outcomes() -> None:
+    warehouse = _SQLiteWarehouse()
+    read_model = FakeReadModel()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+        read_model=read_model,
+    )
+
+    # 1. Normal publication on a running row succeeds and syncs read model.
+    run_ok = repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="backfill",
+        scope="bootstrap",
+        run_id="run-ok",
+    )
+    assert (
+        repository.complete_refresh_run(
+            run_ok,
+            status="completed",
+            generation_id="gen-ok",
+            publish=True,
+        )
+        is True
+    )
+    assert len(read_model.synced) == 1
+    persisted_ok = warehouse.conn.execute(
+        "SELECT status, generation_id, published_at FROM refresh_runs WHERE run_id = ?",
+        (run_ok,),
+    ).fetchone()
+    assert persisted_ok is not None
+    assert persisted_ok[0] == "completed"
+    assert persisted_ok[1] == "gen-ok"
+    assert persisted_ok[2]
+
+    # 2. Lost confirmation / idempotent retry on same generation still confirms True.
+    assert (
+        repository.complete_refresh_run(
+            run_ok,
+            status="completed",
+            generation_id="gen-ok",
+            publish=True,
+        )
+        is True
+    )
+    assert len(read_model.synced) == 2
+
+    # 3. Conflicting generation already published returns False and does not sync.
+    assert (
+        repository.complete_refresh_run(
+            run_ok,
+            status="completed",
+            generation_id="gen-other",
+            publish=True,
+        )
+        is False
+    )
+    assert len(read_model.synced) == 2
+
+    # 4. Run already marked failed affects 0 rows on publish -> returns False and does not sync.
+    run_failed = repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="backfill",
+        scope="bootstrap",
+        run_id="run-already-failed",
+    )
+    assert (
+        repository.complete_refresh_run(
+            run_failed,
+            status="failed",
+            error_message="Marked failed after exceeding stale-run timeout.",
+        )
+        is True
+    )
+    assert (
+        repository.complete_refresh_run(
+            run_failed,
+            status="completed",
+            generation_id="gen-late",
+            publish=True,
+        )
+        is False
+    )
+    assert len(read_model.synced) == 2
+    persisted_failed = warehouse.conn.execute(
+        "SELECT status, generation_id, published_at FROM refresh_runs WHERE run_id = ?",
+        (run_failed,),
+    ).fetchone()
+    assert persisted_failed == ("failed", "", None)
+
+    # 5. Missing run_id returns False and does not sync.
+    assert (
+        repository.complete_refresh_run(
+            "run-missing",
+            status="completed",
+            generation_id="gen-missing",
+            publish=True,
+        )
+        is False
+    )
+    assert len(read_model.synced) == 2
+
+
+def test_stale_run_reconciliation_sqlite_loses_race_against_completed_run() -> None:
+    from model_landscape.services.refresh_runner import _reconcile_stale_running_runs
+
+    warehouse = _SQLiteWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    now = pd.Timestamp("2026-01-20T12:00:00+00:00")
+    started_at = "2026-01-20T04:00:00+00:00"
+    run_id = repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="incremental",
+        scope="drift_quality",
+        run_id="run-raced",
+    )
+    warehouse.conn.execute(
+        "UPDATE refresh_runs SET started_at = ? WHERE run_id = ?",
+        (started_at, run_id),
+    )
+    warehouse.conn.commit()
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="completed",
+            last_run_status="running",
+            last_run_started_at=started_at,
+            consecutive_failures=0,
+        )
+    )
+
+    # Capture stale rows while still running, then complete the run before reconciliation finishes.
+    stale_rows = repository.get_stale_running_refresh_runs("2026-01-20T11:00:00+00:00")
+    assert [row["run_id"] for row in stale_rows] == [run_id]
+
+    assert (
+        repository.complete_refresh_run(
+            run_id,
+            status="completed",
+            generation_id=run_id,
+            publish=True,
+        )
+        is True
+    )
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="completed",
+            last_run_status="completed",
+            last_run_started_at=started_at,
+            last_run_completed_at="2026-01-20T11:59:59+00:00",
+            consecutive_failures=0,
+        )
+    )
+
+    # Reconciling with the previously fetched stale snapshot must see complete_refresh_run -> False
+    # and leave both refresh_runs and monitor_runtime_state intact.
+    def _stale_snapshot(_started_before: str) -> list[dict[str, object]]:
+        return list(stale_rows)
+
+    repository.get_stale_running_refresh_runs = _stale_snapshot  # type: ignore[method-assign]
+    _reconcile_stale_running_runs(repository, now)
+
+    persisted_run = warehouse.conn.execute(
+        "SELECT status, generation_id, published_at FROM refresh_runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    assert persisted_run is not None
+    assert persisted_run[0] == "completed"
+    assert persisted_run[1] == run_id
+    assert persisted_run[2]
+    runtime_state = repository.get_monitor_runtime_state("payments_risk_v1")
+    assert runtime_state is not None
+    assert runtime_state.last_run_status == "completed"
+    assert runtime_state.consecutive_failures == 0
+    assert runtime_state.backoff_until is None
+
+
+def test_monitor_runtime_state_ddl_and_migrations_include_lease_columns() -> None:
+    from model_landscape.services.schema import ddl, runtime_state_migration_columns
+
+    expected_lease_columns = {
+        "owner_run_id": "STRING",
+        "owner_revision": "BIGINT",
+        "lease_expires_at": "TIMESTAMP",
+    }
+    migrations = runtime_state_migration_columns()
+    runtime_ddl = ddl(TableNames("model_observability", "control_plane"))["monitor_runtime_state"]
+    for column, data_type in expected_lease_columns.items():
+        assert migrations[column] == data_type
+        assert f"{column} {data_type}" in runtime_ddl
+
+    warehouse = FakeWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse, table_names=TableNames("model_observability", "control_plane")
+    )
+    repository.ensure_control_plane()
+
+    for column, data_type in expected_lease_columns.items():
+        assert any(
+            "ALTER TABLE model_observability.control_plane.monitor_runtime_state" in sql
+            and f"ADD COLUMNS ({column} {data_type})" in sql
+            for sql in warehouse.executed
+        )
+
+
+def test_refresh_lease_lifecycle_expiry_takeover_and_runtime_state_fencing_sqlite() -> None:
+    warehouse = _SQLiteWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    t0 = "2026-01-20T12:00:00+00:00"
+    t_mid = "2026-01-20T12:00:30+00:00"
+    t_expired = "2026-01-20T12:02:00+00:00"
+    t_after = "2026-01-20T12:02:30+00:00"
+
+    # Worker 1 acquires lease on a model with no existing monitor_runtime_state row.
+    rev1 = repository.acquire_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-1",
+        lease_seconds=60,
+        now=t0,
+    )
+    assert rev1 == 1
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-1",
+            owner_revision=1,
+            now=t_mid,
+        )
+        is True
+    )
+
+    # Worker 2 cannot steal an active, unexpired lease.
+    assert (
+        repository.acquire_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-2",
+            lease_seconds=60,
+            now=t_mid,
+        )
+        is None
+    )
+
+    # Worker 1's fenced runtime-state upsert succeeds and preserves lease columns.
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="pending",
+            last_run_status="running",
+            last_run_started_at=t0,
+        ),
+        expected_owner_run_id="run-1",
+        expected_owner_revision=1,
+    )
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-1",
+            owner_revision=1,
+            now=t_mid,
+        )
+        is True
+    )
+
+    # Once lease expires, Worker 1 fails verification and Worker 2 takes over at revision 2.
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-1",
+            owner_revision=1,
+            now=t_expired,
+        )
+        is False
+    )
+    rev2 = repository.acquire_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-2",
+        lease_seconds=60,
+        now=t_expired,
+    )
+    assert rev2 == 2
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-2",
+            owner_revision=2,
+            now=t_after,
+        )
+        is True
+    )
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-1",
+            owner_revision=1,
+            now=t_after,
+        )
+        is False
+    )
+
+    # Worker 2 writes its state; stale Worker 1 cannot clobber runtime state or release lease.
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="completed",
+            last_run_status="completed",
+            last_run_started_at=t_expired,
+            last_run_completed_at=t_after,
+            consecutive_failures=0,
+        ),
+        expected_owner_run_id="run-2",
+        expected_owner_revision=2,
+    )
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="pending",
+            last_run_status="failed",
+            last_run_error="stale worker 1 failure",
+            consecutive_failures=1,
+        ),
+        expected_owner_run_id="run-1",
+        expected_owner_revision=1,
+    )
+    repository.release_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-1",
+        owner_revision=1,
+    )
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-2",
+            owner_revision=2,
+            now=t_after,
+        )
+        is True
+    )
+    state_after_stale = repository.get_monitor_runtime_state("payments_risk_v1")
+    assert state_after_stale is not None
+    assert state_after_stale.last_run_status == "completed"
+    assert state_after_stale.bootstrap_status == "completed"
+
+    # Worker 2 releases its lease cleanly; release bumps revision to 3 so prior workers stay fenced.
+    repository.release_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-2",
+        owner_revision=2,
+    )
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-2",
+            owner_revision=2,
+            now=t_after,
+        )
+        is False
+    )
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="pending",
+            last_run_status="failed",
+            last_run_error="late post-release clobber attempt",
+            consecutive_failures=1,
+        ),
+        expected_owner_run_id="run-1",
+        expected_owner_revision=1,
+    )
+    state_after_release = repository.get_monitor_runtime_state("payments_risk_v1")
+    assert state_after_release is not None
+    assert state_after_release.last_run_status == "completed"
+
+    # Next Worker 3 acquires lease at revision 4 (strictly monotonic past released revision 3).
+    rev3 = repository.acquire_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-3",
+        lease_seconds=60,
+        now=t_after,
+    )
+    assert rev3 == 4
+
+
+def test_stale_run_cleanup_bumps_revision_and_fences_late_worker_runtime_state() -> None:
+    from model_landscape.services.refresh_runner import _reconcile_stale_running_runs
+
+    warehouse = _SQLiteWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    started_at = "2026-01-20T04:00:00+00:00"
+    now = pd.Timestamp("2026-01-20T12:00:00+00:00")
+
+    rev1 = repository.acquire_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-1",
+        lease_seconds=3600,
+        now=started_at,
+    )
+    assert rev1 == 1
+    repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="incremental",
+        scope="drift_quality",
+        run_id="run-1",
+    )
+    warehouse.conn.execute(
+        "UPDATE refresh_runs SET started_at = ? WHERE run_id = ?",
+        (started_at, "run-1"),
+    )
+    warehouse.conn.commit()
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="completed",
+            last_run_status="running",
+            last_run_started_at=started_at,
+            consecutive_failures=0,
+        ),
+        expected_owner_run_id="run-1",
+        expected_owner_revision=1,
+    )
+
+    _reconcile_stale_running_runs(repository, now)
+
+    lease_row = warehouse.conn.execute(
+        "SELECT owner_run_id, owner_revision, lease_expires_at "
+        "FROM monitor_runtime_state WHERE model_key = ?",
+        ("payments_risk_v1",),
+    ).fetchone()
+    assert lease_row == ("", 2, None)
+
+    state_after_cleanup = repository.get_monitor_runtime_state("payments_risk_v1")
+    assert state_after_cleanup is not None
+    assert state_after_cleanup.last_run_status == "failed"
+    assert state_after_cleanup.backoff_until is not None
+
+    # Late run-1 with stale revision 1 must be strictly rejected and must not clobber backoff.
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="completed",
+            last_run_status="completed",
+            last_run_started_at=started_at,
+            last_run_completed_at=now.isoformat(),
+            backoff_until=None,
+            consecutive_failures=0,
+        ),
+        expected_owner_run_id="run-1",
+        expected_owner_revision=1,
+    )
+    preserved_state = repository.get_monitor_runtime_state("payments_risk_v1")
+    assert preserved_state is not None
+    assert preserved_state.last_run_status == "failed"
+    assert preserved_state.backoff_until == state_after_cleanup.backoff_until
+
+    # Fenced upsert must never resurrect a deleted monitor row.
+    warehouse.conn.execute(
+        "DELETE FROM monitor_runtime_state WHERE model_key = ?",
+        ("payments_risk_v1",),
+    )
+    warehouse.conn.commit()
+    repository.upsert_monitor_runtime_state(
+        MonitorRuntimeState(
+            model_key="payments_risk_v1",
+            bootstrap_status="completed",
+            last_run_status="completed",
+        ),
+        expected_owner_run_id="run-1",
+        expected_owner_revision=1,
+    )
+    assert repository.get_monitor_runtime_state("payments_risk_v1") is None
+
+
+def test_acquire_refresh_lease_retries_transient_concurrent_write_and_handles_duplicate_rows(
+    monkeypatch,
+) -> None:
+    from model_landscape.services import control_plane as control_plane_module
+
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(control_plane_module.time, "sleep", sleep_calls.append)
+
+    # 1. Transient Delta concurrent-write conflicts retry and succeed on attempt 3.
+    class _TransientConflictWarehouse(_SQLiteWarehouse):
+        def __init__(self) -> None:
+            super().__init__()
+            self.merge_attempts = 0
+
+        def execute_params(self, sql: str, params: tuple) -> None:
+            if "MERGE INTO" in sql and "monitor_runtime_state" in sql:
+                self.merge_attempts += 1
+                if self.merge_attempts < 3:
+                    raise RuntimeError(
+                        "[DELTA_CONCURRENT_APPEND] ConcurrentAppendException: concurrent file"
+                    )
+            super().execute_params(sql, params)
+
+    transient_wh = _TransientConflictWarehouse()
+    transient_repo = ControlPlaneRepository(
+        warehouse=transient_wh,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    rev = transient_repo.acquire_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-retry-ok",
+        lease_seconds=60,
+        now="2026-01-20T12:00:00+00:00",
+    )
+    assert rev == 1
+    assert transient_wh.merge_attempts == 3
+    assert len(sleep_calls) == 2
+
+    # 2. Exhausted concurrent-write retries return None cleanly.
+    class _AlwaysConflictWarehouse(FakeWarehouse):
+        def __init__(self) -> None:
+            super().__init__()
+            self.merge_attempts = 0
+
+        def execute_params(self, sql: str, params: tuple) -> None:
+            if "MERGE INTO" in sql and "monitor_runtime_state" in sql:
+                self.merge_attempts += 1
+                raise RuntimeError("ConcurrentModificationException: persistent contention")
+            super().execute_params(sql, params)
+
+    conflict_wh = _AlwaysConflictWarehouse()
+    conflict_repo = ControlPlaneRepository(
+        warehouse=conflict_wh,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    assert (
+        conflict_repo.acquire_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-conflict",
+            lease_seconds=60,
+            now="2026-01-20T12:00:00+00:00",
+        )
+        is None
+    )
+    assert conflict_wh.merge_attempts == 3
+
+    # 3. Duplicate rows owned solely by run_id acquire cleanly at max(revision) without starving.
+    dup_wh = _SQLiteWarehouse(allow_duplicate_runtime_rows=True)
+    dup_wh.conn.executemany(
+        """
+        INSERT INTO monitor_runtime_state (
+            model_key, bootstrap_status, consecutive_failures,
+            owner_run_id, owner_revision, lease_expires_at
+        ) VALUES (?, 'completed', 0, '', ?, NULL)
+        """,
+        [("payments_risk_v1", 1), ("payments_risk_v1", 4)],
+    )
+    dup_wh.conn.commit()
+    dup_repo = ControlPlaneRepository(
+        warehouse=dup_wh,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    dup_rev = dup_repo.acquire_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-dup-owner",
+        lease_seconds=60,
+        now="2026-01-20T12:00:00+00:00",
+    )
+    assert dup_rev == 5
+    assert (
+        dup_repo.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-dup-owner",
+            owner_revision=5,
+            now="2026-01-20T12:00:30+00:00",
+        )
+        is True
+    )
+    dup_repo.release_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-dup-owner",
+        owner_revision=5,
+    )
+    remaining_owners = dup_wh.conn.execute(
+        "SELECT owner_run_id FROM monitor_runtime_state WHERE model_key = ?",
+        ("payments_risk_v1",),
+    ).fetchall()
+    assert remaining_owners == [("",), ("",)]
+
+    # 4. Duplicate rows with conflicting active owner release run_id's row and return None.
+    split_wh = _SQLiteWarehouse(allow_duplicate_runtime_rows=True)
+    split_wh.conn.executemany(
+        """
+        INSERT INTO monitor_runtime_state (
+            model_key, bootstrap_status, consecutive_failures,
+            owner_run_id, owner_revision, lease_expires_at
+        ) VALUES (?, 'completed', 0, ?, ?, ?)
+        """,
+        [
+            ("payments_risk_v1", "run-other", 3, "2026-01-20T12:30:00.000000+00:00"),
+            ("payments_risk_v1", "", 1, None),
+        ],
+    )
+    split_wh.conn.commit()
+    split_repo = ControlPlaneRepository(
+        warehouse=split_wh,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    assert (
+        split_repo.acquire_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-contender",
+            lease_seconds=60,
+            now="2026-01-20T12:00:00+00:00",
+        )
+        is None
+    )
+    split_owners = sorted(
+        row[0]
+        for row in split_wh.conn.execute(
+            "SELECT owner_run_id FROM monitor_runtime_state WHERE model_key = ?",
+            ("payments_risk_v1",),
+        ).fetchall()
+    )
+    assert split_owners == ["", "run-other"]
+
+
+def test_as_text_and_row_to_runtime_state_handle_nat_na_and_nan() -> None:
+    from model_landscape.services.control_plane import _as_text
+
+    assert _as_text(None) == ""
+    assert _as_text(pd.NaT) == ""
+    assert _as_text(pd.NA) == ""
+    assert _as_text(float("nan")) == ""
+    assert _as_text(["a", "b"]) == "['a', 'b']"
+
+    repository = ControlPlaneRepository(
+        warehouse=FakeWarehouse(),
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    state = repository._row_to_runtime_state(
+        pd.Series(
+            {
+                "model_key": "payments_risk_v1",
+                "bootstrap_status": pd.NA,
+                "last_drift_refresh_at": pd.NaT,
+                "last_performance_refresh_at": pd.NaT,
+                "next_drift_due_at": float("nan"),
+                "next_performance_due_at": pd.NaT,
+                "last_label_watermark": pd.NA,
+                "last_run_status": float("nan"),
+                "last_run_error": pd.NA,
+                "last_run_started_at": pd.NaT,
+                "last_run_completed_at": pd.NaT,
+                "backoff_until": pd.NaT,
+                "consecutive_failures": pd.NA,
+            }
+        )
+    )
+    assert state.model_key == "payments_risk_v1"
+    assert state.bootstrap_status == "pending"
+    assert state.last_drift_refresh_at is None
+    assert state.last_performance_refresh_at is None
+    assert state.next_drift_due_at is None
+    assert state.next_performance_due_at is None
+    assert state.last_label_watermark is None
+    assert state.last_run_status is None
+    assert state.last_run_error is None
+    assert state.last_run_started_at is None
+    assert state.last_run_completed_at is None
+    assert state.backoff_until is None
+    assert state.consecutive_failures == 0
+
+
+def test_verify_refresh_lease_rejects_null_expiry_and_evaluates_expiry_in_sql() -> None:
+    warehouse = _SQLiteWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    rev = repository.acquire_refresh_lease(
+        model_key="payments_risk_v1",
+        run_id="run-1",
+        lease_seconds=60,
+        now="2026-01-20T12:00:00+00:00",
+    )
+    assert rev == 1
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-1",
+            owner_revision=1,
+            now="2026-01-20T12:00:30+00:00",
+        )
+        is True
+    )
+    verify_sql, _ = warehouse.query_param_calls[-1]
+    assert "AS lease_active" in verify_sql
+    assert "lease_expires_at IS NOT NULL" in verify_sql
+    assert "lease_expires_at > CAST(%s AS TIMESTAMP)" in verify_sql
+
+    # Exact expiry boundary and past expiry must return False.
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-1",
+            owner_revision=1,
+            now="2026-01-20T12:01:00+00:00",
+        )
+        is False
+    )
+
+    # NULL lease_expires_at must be rejected consistently with acquire_refresh_lease.
+    warehouse.conn.execute(
+        "UPDATE monitor_runtime_state SET lease_expires_at = NULL WHERE model_key = ?",
+        ("payments_risk_v1",),
+    )
+    warehouse.conn.commit()
+    assert (
+        repository.verify_refresh_lease(
+            model_key="payments_risk_v1",
+            run_id="run-1",
+            owner_revision=1,
+            now="2026-01-20T12:00:10+00:00",
+        )
+        is False
+    )
+
+
+def test_complete_refresh_run_rejects_empty_generation_id_on_publish() -> None:
+    warehouse = _SQLiteWarehouse()
+    read_model = FakeReadModel()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+        read_model=read_model,
+    )
+    run_id = repository.start_refresh_run(
+        model_key="payments_risk_v1",
+        requested_mode="auto",
+        run_kind="backfill",
+        scope="bootstrap",
+        run_id="run-empty-gen",
+    )
+
+    for bad_generation in ("", "   ", None):
+        assert (
+            repository.complete_refresh_run(
+                run_id,
+                status="completed",
+                generation_id=bad_generation,
+                publish=True,
+            )
+            is False
+        )
+
+    assert read_model.synced == []
+    persisted = warehouse.conn.execute(
+        "SELECT status, generation_id, published_at FROM refresh_runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    assert persisted == ("running", "", None)

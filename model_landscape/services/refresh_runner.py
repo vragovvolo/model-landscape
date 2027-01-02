@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import inspect
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
 from typing import Literal
+from uuid import uuid4
 
 import pandas as pd
 
@@ -39,6 +41,81 @@ _TIMING_KWARG_NAMES: tuple[str, ...] = (
     "persistence_ms",
     "total_duration_ms",
 )
+_IN_PROCESS_MODEL_LOCKS_GUARD = threading.Lock()
+_IN_PROCESS_MODEL_LOCKS: dict[tuple[int, str], threading.Lock] = {}
+
+
+class _LeaseLostError(RuntimeError):
+    """Raised when a refresh worker no longer holds the per-model lease."""
+
+
+class _PublicationNotConfirmedError(RuntimeError):
+    """Raised when refresh publication could not be confirmed as persisted."""
+
+
+def _try_acquire_in_process_model_lock(
+    repository: object, model_key: str
+) -> tuple[tuple[int, str], threading.Lock] | None:
+    lock_key = (id(repository), model_key)
+    with _IN_PROCESS_MODEL_LOCKS_GUARD:
+        if lock_key in _IN_PROCESS_MODEL_LOCKS:
+            return None
+        lock = threading.Lock()
+        lock.acquire()
+        _IN_PROCESS_MODEL_LOCKS[lock_key] = lock
+        return lock_key, lock
+
+
+def _release_in_process_model_lock(lock_key: tuple[int, str], lock: threading.Lock) -> None:
+    with _IN_PROCESS_MODEL_LOCKS_GUARD:
+        if _IN_PROCESS_MODEL_LOCKS.get(lock_key) is lock:
+            _IN_PROCESS_MODEL_LOCKS.pop(lock_key, None)
+        if lock.locked():
+            lock.release()
+
+
+def _verify_refresh_lease(
+    repository: ControlPlaneRepository,
+    *,
+    model_key: str,
+    run_id: str,
+    owner_revision: int | None,
+) -> bool:
+    if owner_revision is None or not hasattr(repository, "verify_refresh_lease"):
+        return True
+    return bool(
+        repository.verify_refresh_lease(
+            model_key=model_key,
+            run_id=run_id,
+            owner_revision=owner_revision,
+            now=_utc_now().isoformat(),
+        )
+    )
+
+
+def _release_refresh_lease_safely(
+    repository: ControlPlaneRepository,
+    *,
+    model_key: str,
+    run_id: str,
+    owner_revision: int | None = None,
+) -> None:
+    if not hasattr(repository, "release_refresh_lease"):
+        return
+    try:
+        repository.release_refresh_lease(
+            model_key=model_key,
+            run_id=run_id,
+            owner_revision=owner_revision,
+        )
+    except Exception as error:
+        logger.warning(
+            "Failed to release refresh lease for %s (run_id=%s, revision=%s): %s",
+            model_key,
+            run_id,
+            owner_revision,
+            error,
+        )
 
 
 @dataclass(frozen=True)
@@ -852,9 +929,38 @@ def _get_runtime_state(
     return _inferred_runtime_state(repository, config, now=now)
 
 
-def _upsert_runtime_state(repository: ControlPlaneRepository, state: MonitorRuntimeState) -> None:
-    if hasattr(repository, "upsert_monitor_runtime_state"):
-        repository.upsert_monitor_runtime_state(state)
+def _upsert_runtime_state(
+    repository: ControlPlaneRepository,
+    state: MonitorRuntimeState,
+    *,
+    expected_owner_run_id: str | None = None,
+    expected_owner_revision: int | None = None,
+) -> None:
+    if not hasattr(repository, "upsert_monitor_runtime_state"):
+        return
+    upsert_fn = repository.upsert_monitor_runtime_state
+    if expected_owner_run_id is None and expected_owner_revision is None:
+        upsert_fn(state)
+        return
+    try:
+        signature = inspect.signature(upsert_fn)
+    except (TypeError, ValueError):
+        upsert_fn(state)
+        return
+    parameters = signature.parameters
+    accepts_var_kwargs = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+    )
+    extra_kwargs: dict[str, object] = {}
+    if expected_owner_run_id is not None and (
+        accepts_var_kwargs or "expected_owner_run_id" in parameters
+    ):
+        extra_kwargs["expected_owner_run_id"] = expected_owner_run_id
+    if expected_owner_revision is not None and (
+        accepts_var_kwargs or "expected_owner_revision" in parameters
+    ):
+        extra_kwargs["expected_owner_revision"] = expected_owner_revision
+    upsert_fn(state, **extra_kwargs)
 
 
 def _get_source_date_range(
@@ -1032,7 +1138,7 @@ def _complete_refresh_run(
     repository: ControlPlaneRepository,
     run_id: str,
     **kwargs: object,
-) -> None:
+) -> bool:
     complete_fn = repository.complete_refresh_run
     try:
         signature = inspect.signature(complete_fn)
@@ -1051,12 +1157,27 @@ def _complete_refresh_run(
                 for key, value in kwargs.items()
                 if key not in _TIMING_KWARG_NAMES or key in parameters
             }
-    complete_fn(run_id, **filtered_kwargs)
+    result = complete_fn(run_id, **filtered_kwargs)
+    return True if result is None else bool(result)
 
 
-def _start_refresh_run(repository: ControlPlaneRepository, **kwargs) -> str:
+def _start_refresh_run(repository: ControlPlaneRepository, **kwargs: object) -> str:
+    start_fn = repository.start_refresh_run
     try:
-        return repository.start_refresh_run(**kwargs)
+        signature = inspect.signature(start_fn)
+    except (TypeError, ValueError):
+        filtered_kwargs = dict(kwargs)
+    else:
+        parameters = signature.parameters
+        accepts_var_kwargs = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+        )
+        if accepts_var_kwargs:
+            filtered_kwargs = dict(kwargs)
+        else:
+            filtered_kwargs = {key: value for key, value in kwargs.items() if key in parameters}
+    try:
+        return start_fn(**filtered_kwargs)
     except TypeError:
         fallback = {
             "model_key": kwargs["model_key"],
@@ -1065,7 +1186,7 @@ def _start_refresh_run(repository: ControlPlaneRepository, **kwargs) -> str:
             "data_min_date": kwargs.get("data_min_date"),
             "data_max_date": kwargs.get("data_max_date"),
         }
-        return repository.start_refresh_run(**fallback)
+        return start_fn(**fallback)
 
 
 def _update_refresh_run_metadata(repository: ControlPlaneRepository, run_id: str, **kwargs) -> None:
@@ -1263,34 +1384,47 @@ def _reconcile_stale_running_runs(repository: ControlPlaneRepository, now: pd.Ti
         if not run_id or not model_key:
             continue
         message = "Marked failed after exceeding stale-run timeout."
-        repository.complete_refresh_run(run_id, status="failed", error_message=message)
+        if not _complete_refresh_run(repository, run_id, status="failed", error_message=message):
+            logger.info(
+                "Skipping runtime-state overwrite for %s during stale-run cleanup of %s "
+                "because the run already reached a different terminal state",
+                model_key,
+                run_id,
+            )
+            continue
         state = (
             repository.get_monitor_runtime_state(model_key)
             if hasattr(repository, "get_monitor_runtime_state")
             else None
         )
-        if state is None:
-            continue
-        stale_started_at = _coerce_timestamp(row.get("started_at"))
-        if _runtime_state_has_newer_run(
-            state,
-            stale_started_at=stale_started_at,
-            stale_cutoff=stale_cutoff,
-        ):
-            logger.info(
-                "Skipping runtime-state overwrite for %s during stale-run cleanup of %s "
-                "because a newer run already updated monitor_runtime_state",
-                model_key,
-                run_id,
-            )
-            continue
-        _upsert_runtime_state(
-            repository,
-            _schedule_state_after_failure(
+        if state is not None:
+            stale_started_at = _coerce_timestamp(row.get("started_at"))
+            if _runtime_state_has_newer_run(
                 state,
-                completed_at=now,
-                error_message=message,
-            ),
+                stale_started_at=stale_started_at,
+                stale_cutoff=stale_cutoff,
+            ):
+                logger.info(
+                    "Skipping runtime-state overwrite for %s during stale-run cleanup of %s "
+                    "because a newer run already updated monitor_runtime_state",
+                    model_key,
+                    run_id,
+                )
+            else:
+                _upsert_runtime_state(
+                    repository,
+                    _schedule_state_after_failure(
+                        state,
+                        completed_at=now,
+                        error_message=message,
+                    ),
+                    expected_owner_run_id=run_id,
+                )
+        _release_refresh_lease_safely(
+            repository,
+            model_key=model_key,
+            run_id=run_id,
+            owner_revision=None,
         )
 
 
@@ -1465,247 +1599,132 @@ def _execute_target(
     requested_mode: str,
 ) -> MonitorRefreshResult:
     config = target.config
-    preloaded_window_keys: set[tuple[str, str, str, str]] | None = None
-    stored_state = (
-        repository.get_monitor_runtime_state(config.model_key)
-        if hasattr(repository, "get_monitor_runtime_state")
-        else None
-    )
-    if stored_state is not None:
-        state = stored_state
-    else:
-        preloaded_window_keys = _get_existing_window_keys(
-            repository, config.model_key, ignore_errors=True
-        )
-        state = _inferred_runtime_state(
-            repository, config, existing_window_keys=preloaded_window_keys
-        )
     scheduled_at_text = target.scheduled_at.isoformat()
     started_at = _utc_now()
     run_kind = "backfill" if target.scope == "bootstrap" else "incremental"
-    run_id: str | None = _start_refresh_run(
-        repository,
-        model_key=config.model_key,
-        requested_mode=requested_mode,
-        run_kind=run_kind,
-        scope=target.scope,
-        scheduled_at=scheduled_at_text,
-    )
-    running_state = _schedule_state_running(state, started_at=started_at)
-    _upsert_runtime_state(repository, running_state)
 
-    target_started_monotonic = _monotonic()
-    stage_timings_ms: dict[str, int | None] = {
-        "source_metadata_ms": None,
-        "daily_profiles_ms": None,
-        "derivation_ms": None,
-        "persistence_ms": None,
-    }
-    active_stage: str | None = "source_metadata_ms"
-    active_stage_started: float | None = target_started_monotonic
+    lease_run_id = str(uuid4())
+    owner_revision: int | None = None
+    in_process_lock_handle: tuple[tuple[int, str], threading.Lock] | None = None
+    if hasattr(repository, "acquire_refresh_lease"):
+        lease_seconds = max(int(settings.refresh_stale_run_minutes) * 60, 60)
+        owner_revision = repository.acquire_refresh_lease(
+            model_key=config.model_key,
+            run_id=lease_run_id,
+            lease_seconds=lease_seconds,
+            now=started_at.isoformat(),
+        )
+        if owner_revision is None:
+            logger.info(
+                "Skipping refresh for %s (%s): monitor lease is already held by another worker.",
+                config.model_key,
+                target.scope,
+            )
+            return MonitorRefreshResult(
+                model_key=config.model_key,
+                scope=target.scope,
+                status="skipped",
+                counts=RefreshCounts(
+                    models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
+                ),
+            )
+    else:
+        in_process_lock_handle = _try_acquire_in_process_model_lock(repository, config.model_key)
+        if in_process_lock_handle is None:
+            logger.info(
+                "Skipping refresh for %s (%s): monitor is already running in another worker.",
+                config.model_key,
+                target.scope,
+            )
+            return MonitorRefreshResult(
+                model_key=config.model_key,
+                scope=target.scope,
+                status="skipped",
+                counts=RefreshCounts(
+                    models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
+                ),
+            )
 
-    def _end_stage(now_monotonic: float | None = None) -> float:
-        nonlocal active_stage, active_stage_started
-        now_value = _monotonic() if now_monotonic is None else now_monotonic
-        if active_stage is not None and active_stage_started is not None:
-            elapsed = _elapsed_ms(active_stage_started, now_value)
-            previous = stage_timings_ms[active_stage]
-            stage_timings_ms[active_stage] = elapsed if previous is None else previous + elapsed
-        active_stage = None
-        active_stage_started = None
-        return now_value
-
-    def _begin_stage(stage_name: str) -> None:
-        nonlocal active_stage, active_stage_started
-        now_value = _end_stage()
-        active_stage = stage_name
-        active_stage_started = now_value
-
-    def _timing_kwargs() -> dict[str, int | None]:
-        now_value = _end_stage()
-        return {
-            "source_metadata_ms": stage_timings_ms["source_metadata_ms"],
-            "daily_profiles_ms": stage_timings_ms["daily_profiles_ms"],
-            "derivation_ms": stage_timings_ms["derivation_ms"],
-            "persistence_ms": stage_timings_ms["persistence_ms"],
-            "total_duration_ms": _elapsed_ms(target_started_monotonic, now_value),
-        }
-
+    owner_guard_run_id = lease_run_id if owner_revision is not None else None
+    run_id: str | None = None
     published = False
     try:
-        now = _utc_now()
-        data_min_date, data_max_date = _get_source_date_range(repository, config)
-        if not data_max_date:
-            _update_refresh_run_metadata(
-                repository,
-                run_id,
-                data_min_date=data_min_date,
-                data_max_date=data_max_date,
-            )
-            _complete_refresh_run(
-                repository,
-                run_id,
-                status="skipped",
-                error_message="No source rows available for this monitor.",
-                **_timing_kwargs(),
-            )
-            _upsert_runtime_state(
-                repository,
-                _schedule_state_after_skip(
-                    config,
-                    running_state,
-                    scope=target.scope,
-                    completed_at=_utc_now(),
-                    message="No source rows available for this monitor.",
-                ),
-            )
-            return MonitorRefreshResult(
-                model_key=config.model_key,
-                scope=target.scope,
-                status="skipped",
-                counts=RefreshCounts(
-                    models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
-                ),
-                run_id=run_id,
-            )
-
-        latest_date = pd.Timestamp(data_max_date)
-        earliest_date = pd.Timestamp(data_min_date) if data_min_date else None
-        existing_window_keys: set[tuple[str, str, str, str]] | None = None
-        effective_existing_window_keys: set[tuple[str, str, str, str]] | None = None
-
-        def _skip_no_due_windows() -> MonitorRefreshResult:
-            _update_refresh_run_metadata(
-                repository,
-                run_id,
-                data_min_date=data_min_date,
-                data_max_date=data_max_date,
-            )
-            _complete_refresh_run(
-                repository,
-                run_id,
-                status="skipped",
-                error_message="No new comparison windows are due for this monitor.",
-                **_timing_kwargs(),
-            )
-            _upsert_runtime_state(
-                repository,
-                _schedule_state_after_skip(
-                    config,
-                    running_state,
-                    scope=target.scope,
-                    completed_at=_utc_now(),
-                    message="No new comparison windows are due for this monitor.",
-                ),
-            )
-            return MonitorRefreshResult(
-                model_key=config.model_key,
-                scope=target.scope,
-                status="skipped",
-                counts=RefreshCounts(
-                    models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
-                ),
-                run_id=run_id,
-            )
-
-        if target.scope == "bootstrap":
-            range_start, range_end = _bootstrap_range(config, latest_date)
-            if range_start is None or range_end is None:
-                return _skip_no_due_windows()
-        elif target.scope == "drift_quality":
-            existing_window_keys = (
-                preloaded_window_keys
-                if preloaded_window_keys is not None
-                else _get_existing_window_keys(repository, config.model_key)
-            )
-            effective_existing_window_keys = _settled_existing_window_keys(
-                existing_window_keys,
-                now=now,
-            )
-            effective_min_date = data_min_date or (
-                config.baseline.baseline_start if config.baseline.is_fixed else None
-            )
-            if effective_min_date:
-                due_candidates = generate_window_metadata(
-                    min_date=effective_min_date,
-                    max_date=data_max_date,
-                    baseline=config.baseline,
-                    model_key=config.model_key,
-                    existing_window_keys=effective_existing_window_keys,
-                )
-                if not due_candidates:
-                    return _skip_no_due_windows()
-            has_persisted_baseline = _has_persisted_fixed_baseline_profiles(
-                repository,
-                config,
-                existing_window_keys,
-                now=now,
-            )
-            range_start, range_end = _drift_range(
-                config,
-                state,
-                latest_date,
-                existing_window_keys=existing_window_keys,
-                data_min_date=earliest_date,
-                now=now,
-                has_persisted_baseline_profiles=has_persisted_baseline,
-            )
-            if range_start is None or range_end is None:
-                return _skip_no_due_windows()
+        preloaded_window_keys: set[tuple[str, str, str, str]] | None = None
+        stored_state = (
+            repository.get_monitor_runtime_state(config.model_key)
+            if hasattr(repository, "get_monitor_runtime_state")
+            else None
+        )
+        is_uninitialized_lease_row = (
+            stored_state is not None
+            and _normalized_bootstrap_status(stored_state) == "pending"
+            and _safe_state_value(stored_state, "last_run_status", None) in (None, "")
+            and _safe_state_value(stored_state, "last_run_started_at", None) in (None, "")
+            and _safe_state_value(stored_state, "last_run_completed_at", None) in (None, "")
+            and _safe_state_value(stored_state, "last_drift_refresh_at", None) in (None, "")
+            and _safe_state_value(stored_state, "last_performance_refresh_at", None) in (None, "")
+            and _safe_state_value(stored_state, "next_drift_due_at", None) in (None, "")
+            and _safe_state_value(stored_state, "next_performance_due_at", None) in (None, "")
+            and _safe_state_value(stored_state, "backoff_until", None) in (None, "")
+            and int(_safe_state_value(stored_state, "consecutive_failures", 0) or 0) == 0
+        )
+        if stored_state is not None and not is_uninitialized_lease_row:
+            state = stored_state
         else:
-            range_start, range_end = _performance_range(config, latest_date)
-            if config.baseline.is_fixed and (range_start is None or range_end is None):
-                return _skip_no_due_windows()
+            preloaded_window_keys = _get_existing_window_keys(
+                repository, config.model_key, ignore_errors=True
+            )
+            state = _inferred_runtime_state(
+                repository, config, existing_window_keys=preloaded_window_keys
+            )
+        running_state = _schedule_state_running(state, started_at=started_at)
 
-        include_drift_quality = target.scope != "performance_repair"
-        include_performance = target.scope != "drift_quality"
-        captured_label_watermark: str | None = None
-        if include_performance and config.has_labels:
-            # Capture the label watermark before loading source rows so labels
-            # arriving mid-run are still detected by the next performance repair.
-            captured_label_watermark = _get_label_watermark(
+        target_started_monotonic = _monotonic()
+        stage_timings_ms: dict[str, int | None] = {
+            "source_metadata_ms": None,
+            "daily_profiles_ms": None,
+            "derivation_ms": None,
+            "persistence_ms": None,
+        }
+        active_stage: str | None = "source_metadata_ms"
+        active_stage_started: float | None = target_started_monotonic
+
+        def _end_stage(now_monotonic: float | None = None) -> float:
+            nonlocal active_stage, active_stage_started
+            now_value = _monotonic() if now_monotonic is None else now_monotonic
+            if active_stage is not None and active_stage_started is not None:
+                elapsed = _elapsed_ms(active_stage_started, now_value)
+                previous = stage_timings_ms[active_stage]
+                stage_timings_ms[active_stage] = elapsed if previous is None else previous + elapsed
+            active_stage = None
+            active_stage_started = None
+            return now_value
+
+        def _begin_stage(stage_name: str) -> None:
+            nonlocal active_stage, active_stage_started
+            now_value = _end_stage()
+            active_stage = stage_name
+            active_stage_started = now_value
+
+        def _timing_kwargs() -> dict[str, int | None]:
+            now_value = _end_stage()
+            return {
+                "source_metadata_ms": stage_timings_ms["source_metadata_ms"],
+                "daily_profiles_ms": stage_timings_ms["daily_profiles_ms"],
+                "derivation_ms": stage_timings_ms["derivation_ms"],
+                "persistence_ms": stage_timings_ms["persistence_ms"],
+                "total_duration_ms": _elapsed_ms(target_started_monotonic, now_value),
+            }
+
+        def _finish_skipped(message: str) -> MonitorRefreshResult:
+            assert run_id is not None
+            if _complete_refresh_run(
                 repository,
-                config,
-                start_date=range_start,
-                end_date=range_end,
-            )
-
-        profile = _get_source_profile(
-            repository, config, start_date=range_start, end_date=range_end
-        )
-        bounded_min_date = str(profile.get("min_date") or "") or None
-        bounded_max_date = str(profile.get("max_date") or "") or None
-        _update_refresh_run_metadata(
-            repository,
-            run_id,
-            data_min_date=data_min_date,
-            data_max_date=data_max_date,
-            range_start=range_start,
-            range_end=range_end,
-            rows_scanned=int(profile.get("total_rows", 0) or 0),
-            label_rows_scanned=int(profile.get("label_row_count", 0) or 0),
-        )
-
-        if target.scope == "performance_repair":
-            latest_watermark = captured_label_watermark
-            has_daily_label_rows = _has_daily_label_metric_rows(repository, config.model_key)
-            needs_daily_label_backfill = _needs_daily_label_metric_backfill(
-                repository, config.model_key
-            )
-            if (
-                latest_watermark
-                and latest_watermark == state.last_label_watermark
-                and state.last_performance_refresh_at
-                and has_daily_label_rows
-                and not needs_daily_label_backfill
+                run_id,
+                status="skipped",
+                error_message=message,
+                **_timing_kwargs(),
             ):
-                _complete_refresh_run(
-                    repository,
-                    run_id,
-                    status="skipped",
-                    error_message="Label watermark has not advanced since the previous performance refresh.",
-                    **_timing_kwargs(),
-                )
                 _upsert_runtime_state(
                     repository,
                     _schedule_state_after_skip(
@@ -1713,37 +1732,11 @@ def _execute_target(
                         running_state,
                         scope=target.scope,
                         completed_at=_utc_now(),
-                        message="Label watermark has not advanced since the previous performance refresh.",
+                        message=message,
                     ),
+                    expected_owner_run_id=owner_guard_run_id,
+                    expected_owner_revision=owner_revision,
                 )
-                return MonitorRefreshResult(
-                    model_key=config.model_key,
-                    scope=target.scope,
-                    status="skipped",
-                    counts=RefreshCounts(
-                        models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
-                    ),
-                    run_id=run_id,
-                )
-
-        if not bounded_max_date or int(profile.get("total_rows", 0) or 0) <= 0:
-            _complete_refresh_run(
-                repository,
-                run_id,
-                status="skipped",
-                error_message="No rows found inside the refresh range.",
-                **_timing_kwargs(),
-            )
-            _upsert_runtime_state(
-                repository,
-                _schedule_state_after_skip(
-                    config,
-                    running_state,
-                    scope=target.scope,
-                    completed_at=_utc_now(),
-                    message="No rows found inside the refresh range.",
-                ),
-            )
             return MonitorRefreshResult(
                 model_key=config.model_key,
                 scope=target.scope,
@@ -1754,216 +1747,348 @@ def _execute_target(
                 run_id=run_id,
             )
 
-        metadata_list = generate_window_metadata(
-            min_date=bounded_min_date,
-            max_date=bounded_max_date,
-            baseline=config.baseline,
-            model_key=config.model_key,
-            existing_window_keys=(
-                effective_existing_window_keys if target.scope == "drift_quality" else None
-            ),
-        )
-        if target.scope == "drift_quality":
-            recent_end_floor = (
-                (
-                    _normalize_date(latest_date)
-                    - timedelta(days=max(config.baseline.max_comparison_days - 1, 0))
-                )
-                .date()
-                .isoformat()
+        try:
+            start_kwargs: dict[str, object] = {
+                "model_key": config.model_key,
+                "requested_mode": requested_mode,
+                "run_kind": run_kind,
+                "scope": target.scope,
+                "scheduled_at": scheduled_at_text,
+            }
+            if owner_revision is not None:
+                start_kwargs["run_id"] = lease_run_id
+            run_id = _start_refresh_run(repository, **start_kwargs)
+            _upsert_runtime_state(
+                repository,
+                running_state,
+                expected_owner_run_id=owner_guard_run_id,
+                expected_owner_revision=owner_revision,
             )
-            metadata_list = [
-                metadata
-                for metadata in metadata_list
-                if str(metadata["window_end"]) >= recent_end_floor
-            ]
-        if target.scope == "performance_repair":
-            repair_days = _performance_repair_days(config.performance_cadence_preset)
-            if repair_days is not None:
-                cutoff_date = (
-                    (_normalize_date(latest_date) - timedelta(days=max(repair_days - 1, 0)))
+
+            now = _utc_now()
+            data_min_date, data_max_date = _get_source_date_range(repository, config)
+            if not data_max_date:
+                _update_refresh_run_metadata(
+                    repository,
+                    run_id,
+                    data_min_date=data_min_date,
+                    data_max_date=data_max_date,
+                )
+                return _finish_skipped("No source rows available for this monitor.")
+
+            latest_date = pd.Timestamp(data_max_date)
+            earliest_date = pd.Timestamp(data_min_date) if data_min_date else None
+            existing_window_keys: set[tuple[str, str, str, str]] | None = None
+            effective_existing_window_keys: set[tuple[str, str, str, str]] | None = None
+
+            def _skip_no_due_windows() -> MonitorRefreshResult:
+                assert run_id is not None
+                _update_refresh_run_metadata(
+                    repository,
+                    run_id,
+                    data_min_date=data_min_date,
+                    data_max_date=data_max_date,
+                )
+                return _finish_skipped("No new comparison windows are due for this monitor.")
+
+            if target.scope == "bootstrap":
+                range_start, range_end = _bootstrap_range(config, latest_date)
+                if range_start is None or range_end is None:
+                    return _skip_no_due_windows()
+            elif target.scope == "drift_quality":
+                existing_window_keys = (
+                    preloaded_window_keys
+                    if preloaded_window_keys is not None
+                    else _get_existing_window_keys(repository, config.model_key)
+                )
+                effective_existing_window_keys = _settled_existing_window_keys(
+                    existing_window_keys,
+                    now=now,
+                )
+                effective_min_date = data_min_date or (
+                    config.baseline.baseline_start if config.baseline.is_fixed else None
+                )
+                if effective_min_date:
+                    due_candidates = generate_window_metadata(
+                        min_date=effective_min_date,
+                        max_date=data_max_date,
+                        baseline=config.baseline,
+                        model_key=config.model_key,
+                        existing_window_keys=effective_existing_window_keys,
+                    )
+                    if not due_candidates:
+                        return _skip_no_due_windows()
+                has_persisted_baseline = _has_persisted_fixed_baseline_profiles(
+                    repository,
+                    config,
+                    existing_window_keys,
+                    now=now,
+                )
+                range_start, range_end = _drift_range(
+                    config,
+                    state,
+                    latest_date,
+                    existing_window_keys=existing_window_keys,
+                    data_min_date=earliest_date,
+                    now=now,
+                    has_persisted_baseline_profiles=has_persisted_baseline,
+                )
+                if range_start is None or range_end is None:
+                    return _skip_no_due_windows()
+            else:
+                range_start, range_end = _performance_range(config, latest_date)
+                if config.baseline.is_fixed and (range_start is None or range_end is None):
+                    return _skip_no_due_windows()
+
+            include_drift_quality = target.scope != "performance_repair"
+            include_performance = target.scope != "drift_quality"
+            captured_label_watermark: str | None = None
+            if include_performance and config.has_labels:
+                # Capture the label watermark before loading source rows so labels
+                # arriving mid-run are still detected by the next performance repair.
+                captured_label_watermark = _get_label_watermark(
+                    repository,
+                    config,
+                    start_date=range_start,
+                    end_date=range_end,
+                )
+
+            profile = _get_source_profile(
+                repository, config, start_date=range_start, end_date=range_end
+            )
+            bounded_min_date = str(profile.get("min_date") or "") or None
+            bounded_max_date = str(profile.get("max_date") or "") or None
+            _update_refresh_run_metadata(
+                repository,
+                run_id,
+                data_min_date=data_min_date,
+                data_max_date=data_max_date,
+                range_start=range_start,
+                range_end=range_end,
+                rows_scanned=int(profile.get("total_rows", 0) or 0),
+                label_rows_scanned=int(profile.get("label_row_count", 0) or 0),
+            )
+
+            if target.scope == "performance_repair":
+                latest_watermark = captured_label_watermark
+                has_daily_label_rows = _has_daily_label_metric_rows(repository, config.model_key)
+                needs_daily_label_backfill = _needs_daily_label_metric_backfill(
+                    repository, config.model_key
+                )
+                if (
+                    latest_watermark
+                    and latest_watermark == state.last_label_watermark
+                    and state.last_performance_refresh_at
+                    and has_daily_label_rows
+                    and not needs_daily_label_backfill
+                ):
+                    return _finish_skipped(
+                        "Label watermark has not advanced since the previous performance refresh."
+                    )
+
+            if not bounded_max_date or int(profile.get("total_rows", 0) or 0) <= 0:
+                return _finish_skipped("No rows found inside the refresh range.")
+
+            metadata_list = generate_window_metadata(
+                min_date=bounded_min_date,
+                max_date=bounded_max_date,
+                baseline=config.baseline,
+                model_key=config.model_key,
+                existing_window_keys=(
+                    effective_existing_window_keys if target.scope == "drift_quality" else None
+                ),
+            )
+            if target.scope == "drift_quality":
+                recent_end_floor = (
+                    (
+                        _normalize_date(latest_date)
+                        - timedelta(days=max(config.baseline.max_comparison_days - 1, 0))
+                    )
                     .date()
                     .isoformat()
                 )
                 metadata_list = [
                     metadata
                     for metadata in metadata_list
-                    if str(metadata["window_end"]) >= cutoff_date
+                    if str(metadata["window_end"]) >= recent_end_floor
                 ]
-        if not metadata_list:
-            _complete_refresh_run(
-                repository,
-                run_id,
-                status="skipped",
-                error_message="No new comparison windows are due for this monitor.",
-                **_timing_kwargs(),
-            )
-            _upsert_runtime_state(
-                repository,
-                _schedule_state_after_skip(
-                    config,
-                    running_state,
-                    scope=target.scope,
-                    completed_at=_utc_now(),
-                    message="No new comparison windows are due for this monitor.",
-                ),
-            )
-            return MonitorRefreshResult(
-                model_key=config.model_key,
-                scope=target.scope,
-                status="skipped",
-                counts=RefreshCounts(
-                    models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
-                ),
-                run_id=run_id,
-            )
-
-        computed_at_text = _utc_now().isoformat(timespec="seconds")
-        quality_rows = (
-            build_quality_rows_from_profile(
-                config=config, profile=profile, computed_at=computed_at_text
-            )
-            if include_drift_quality
-            else []
-        )
-        existing_bin_specs = (
-            repository.get_performance_bin_specs(config.model_key)
-            if (include_drift_quality or include_performance)
-            and hasattr(repository, "get_performance_bin_specs")
-            and target.scope != "bootstrap"
-            else {}
-        )
-        _begin_stage("daily_profiles_ms")
-        (
-            daily_quality_profile_rows,
-            daily_class_quality_profile_rows,
-            daily_feature_profile_rows,
-            daily_class_feature_profile_rows,
-            daily_performance_profile_rows,
-            daily_label_metric_rows,
-            performance_bin_specs,
-        ) = _build_range_daily_profiles(
-            repository,
-            config,
-            range_start=range_start or bounded_min_date or data_min_date or bounded_max_date,
-            range_end=range_end or bounded_max_date,
-            computed_at=computed_at_text,
-            include_drift_quality=include_drift_quality,
-            include_performance=include_performance,
-            existing_bin_specs=existing_bin_specs,
-        )
-        _begin_stage("derivation_ms")
-        derivation_start = min(
-            [str(metadata["baseline_start"]) for metadata in metadata_list],
-            default=range_start or bounded_min_date or data_min_date or bounded_max_date or "",
-        )
-        derivation_end = max(
-            [str(metadata["window_end"]) for metadata in metadata_list],
-            default=range_end or bounded_max_date or data_max_date or derivation_start,
-        )
-        earliest_due_end = min(
-            (str(metadata["window_end"]) for metadata in metadata_list),
-            default="",
-        )
-        latest_due_end = max(
-            (str(metadata["window_end"]) for metadata in metadata_list),
-            default="",
-        )
-        max_existing_end = max(
-            (str(key[3]) for key in (existing_window_keys or ())),
-            default="",
-        )
-        is_interior_gap_heal = bool(
-            target.scope == "drift_quality"
-            and max_existing_end
-            and latest_due_end
-            and latest_due_end < max_existing_end
-        )
-        is_rescoring_existing = bool(
-            target.scope == "drift_quality"
-            and existing_window_keys
-            and earliest_due_end
-            and any(str(key[3]) >= earliest_due_end for key in existing_window_keys)
-        )
-        prior_open_incidents = (
-            _resolve_prior_open_incidents(
-                repository,
-                config.model_key,
-                earliest_due_end=earliest_due_end,
-                is_interior_gap_heal=is_interior_gap_heal,
-                is_rescoring_existing=is_rescoring_existing,
-            )
-            if target.scope == "drift_quality"
-            else {}
-        )
-        if hasattr(repository, "derive_refresh_result_from_daily_profile_rows"):
-            derive_method = repository.derive_refresh_result_from_daily_profile_rows
-            derive_kwargs: dict[str, object] = {
-                "config": config,
-                "metadata_list": metadata_list,
-                "current_daily_quality_profile_rows": daily_quality_profile_rows,
-                "current_daily_class_quality_profile_rows": daily_class_quality_profile_rows,
-                "current_daily_feature_profile_rows": daily_feature_profile_rows,
-                "current_daily_class_feature_profile_rows": daily_class_feature_profile_rows,
-                "current_daily_performance_profile_rows": daily_performance_profile_rows,
-                "current_daily_label_metric_rows": daily_label_metric_rows,
-                "derivation_start": derivation_start,
-                "derivation_end": derivation_end,
-                "computed_at": computed_at_text,
-                "prior_open_incidents": prior_open_incidents,
-                "include_drift_quality": include_drift_quality,
-                "include_performance": include_performance,
-            }
-            derive_sig = inspect.signature(derive_method)
-            if "scope" in derive_sig.parameters or any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                for param in derive_sig.parameters.values()
-            ):
-                derive_kwargs["scope"] = target.scope
-            derived_result = derive_method(**derive_kwargs)
-        else:
-            merged_daily_quality_rows = list(daily_quality_profile_rows)
-            merged_daily_feature_rows = list(daily_feature_profile_rows)
-            merged_daily_performance_rows = list(daily_performance_profile_rows)
-            if target.scope != "bootstrap" and derivation_start and derivation_end:
-                if (
-                    config.baseline.is_fixed
-                    and config.baseline.baseline_start
-                    and config.baseline.baseline_end
-                    and metadata_list
-                ):
-                    current_start_bound = min(
-                        str(metadata["window_start"]) for metadata in metadata_list
+            if target.scope == "performance_repair":
+                repair_days = _performance_repair_days(config.performance_cadence_preset)
+                if repair_days is not None:
+                    cutoff_date = (
+                        (_normalize_date(latest_date) - timedelta(days=max(repair_days - 1, 0)))
+                        .date()
+                        .isoformat()
                     )
-                    if current_start_bound > config.baseline.baseline_end:
-                        base_quality, base_feature, base_performance = _load_persisted_daily_rows(
-                            repository,
-                            config,
-                            start_date=config.baseline.baseline_start,
-                            end_date=config.baseline.baseline_end,
+                    metadata_list = [
+                        metadata
+                        for metadata in metadata_list
+                        if str(metadata["window_end"]) >= cutoff_date
+                    ]
+            if not metadata_list:
+                return _finish_skipped("No new comparison windows are due for this monitor.")
+
+            computed_at_text = _utc_now().isoformat(timespec="seconds")
+            quality_rows = (
+                build_quality_rows_from_profile(
+                    config=config, profile=profile, computed_at=computed_at_text
+                )
+                if include_drift_quality
+                else []
+            )
+            existing_bin_specs = (
+                repository.get_performance_bin_specs(config.model_key)
+                if (include_drift_quality or include_performance)
+                and hasattr(repository, "get_performance_bin_specs")
+                and target.scope != "bootstrap"
+                else {}
+            )
+            _begin_stage("daily_profiles_ms")
+            (
+                daily_quality_profile_rows,
+                daily_class_quality_profile_rows,
+                daily_feature_profile_rows,
+                daily_class_feature_profile_rows,
+                daily_performance_profile_rows,
+                daily_label_metric_rows,
+                performance_bin_specs,
+            ) = _build_range_daily_profiles(
+                repository,
+                config,
+                range_start=range_start or bounded_min_date or data_min_date or bounded_max_date,
+                range_end=range_end or bounded_max_date,
+                computed_at=computed_at_text,
+                include_drift_quality=include_drift_quality,
+                include_performance=include_performance,
+                existing_bin_specs=existing_bin_specs,
+            )
+            _begin_stage("derivation_ms")
+            derivation_start = min(
+                [str(metadata["baseline_start"]) for metadata in metadata_list],
+                default=range_start or bounded_min_date or data_min_date or bounded_max_date or "",
+            )
+            derivation_end = max(
+                [str(metadata["window_end"]) for metadata in metadata_list],
+                default=range_end or bounded_max_date or data_max_date or derivation_start,
+            )
+            earliest_due_end = min(
+                (str(metadata["window_end"]) for metadata in metadata_list),
+                default="",
+            )
+            latest_due_end = max(
+                (str(metadata["window_end"]) for metadata in metadata_list),
+                default="",
+            )
+            max_existing_end = max(
+                (str(key[3]) for key in (existing_window_keys or ())),
+                default="",
+            )
+            is_interior_gap_heal = bool(
+                target.scope == "drift_quality"
+                and max_existing_end
+                and latest_due_end
+                and latest_due_end < max_existing_end
+            )
+            is_rescoring_existing = bool(
+                target.scope == "drift_quality"
+                and existing_window_keys
+                and earliest_due_end
+                and any(str(key[3]) >= earliest_due_end for key in existing_window_keys)
+            )
+            prior_open_incidents = (
+                _resolve_prior_open_incidents(
+                    repository,
+                    config.model_key,
+                    earliest_due_end=earliest_due_end,
+                    is_interior_gap_heal=is_interior_gap_heal,
+                    is_rescoring_existing=is_rescoring_existing,
+                )
+                if target.scope == "drift_quality"
+                else {}
+            )
+            if hasattr(repository, "derive_refresh_result_from_daily_profile_rows"):
+                derive_method = repository.derive_refresh_result_from_daily_profile_rows
+                derive_kwargs: dict[str, object] = {
+                    "config": config,
+                    "metadata_list": metadata_list,
+                    "current_daily_quality_profile_rows": daily_quality_profile_rows,
+                    "current_daily_class_quality_profile_rows": daily_class_quality_profile_rows,
+                    "current_daily_feature_profile_rows": daily_feature_profile_rows,
+                    "current_daily_class_feature_profile_rows": daily_class_feature_profile_rows,
+                    "current_daily_performance_profile_rows": daily_performance_profile_rows,
+                    "current_daily_label_metric_rows": daily_label_metric_rows,
+                    "derivation_start": derivation_start,
+                    "derivation_end": derivation_end,
+                    "computed_at": computed_at_text,
+                    "prior_open_incidents": prior_open_incidents,
+                    "include_drift_quality": include_drift_quality,
+                    "include_performance": include_performance,
+                }
+                derive_sig = inspect.signature(derive_method)
+                if "scope" in derive_sig.parameters or any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in derive_sig.parameters.values()
+                ):
+                    derive_kwargs["scope"] = target.scope
+                derived_result = derive_method(**derive_kwargs)
+            else:
+                merged_daily_quality_rows = list(daily_quality_profile_rows)
+                merged_daily_feature_rows = list(daily_feature_profile_rows)
+                merged_daily_performance_rows = list(daily_performance_profile_rows)
+                if target.scope != "bootstrap" and derivation_start and derivation_end:
+                    if (
+                        config.baseline.is_fixed
+                        and config.baseline.baseline_start
+                        and config.baseline.baseline_end
+                        and metadata_list
+                    ):
+                        current_start_bound = min(
+                            str(metadata["window_start"]) for metadata in metadata_list
                         )
-                        cur_quality, cur_feature, cur_performance = _load_persisted_daily_rows(
-                            repository,
-                            config,
-                            start_date=current_start_bound,
-                            end_date=derivation_end,
-                        )
-                        persisted_quality_rows = _merge_daily_rows(
-                            base_quality, cur_quality, key_fields=("profile_date",)
-                        )
-                        persisted_feature_rows = _merge_daily_rows(
-                            base_feature, cur_feature, key_fields=("profile_date", "feature_name")
-                        )
-                        persisted_performance_rows = _merge_daily_rows(
-                            base_performance,
-                            cur_performance,
-                            key_fields=(
-                                "profile_date",
-                                "feature_name",
-                                "bin_label",
-                                "metric_name",
-                            ),
-                        )
+                        if current_start_bound > config.baseline.baseline_end:
+                            base_quality, base_feature, base_performance = (
+                                _load_persisted_daily_rows(
+                                    repository,
+                                    config,
+                                    start_date=config.baseline.baseline_start,
+                                    end_date=config.baseline.baseline_end,
+                                )
+                            )
+                            cur_quality, cur_feature, cur_performance = _load_persisted_daily_rows(
+                                repository,
+                                config,
+                                start_date=current_start_bound,
+                                end_date=derivation_end,
+                            )
+                            persisted_quality_rows = _merge_daily_rows(
+                                base_quality, cur_quality, key_fields=("profile_date",)
+                            )
+                            persisted_feature_rows = _merge_daily_rows(
+                                base_feature,
+                                cur_feature,
+                                key_fields=("profile_date", "feature_name"),
+                            )
+                            persisted_performance_rows = _merge_daily_rows(
+                                base_performance,
+                                cur_performance,
+                                key_fields=(
+                                    "profile_date",
+                                    "feature_name",
+                                    "bin_label",
+                                    "metric_name",
+                                ),
+                            )
+                        else:
+                            (
+                                persisted_quality_rows,
+                                persisted_feature_rows,
+                                persisted_performance_rows,
+                            ) = _load_persisted_daily_rows(
+                                repository,
+                                config,
+                                start_date=derivation_start,
+                                end_date=derivation_end,
+                            )
                     else:
                         (
                             persisted_quality_rows,
@@ -1975,241 +2100,262 @@ def _execute_target(
                             start_date=derivation_start,
                             end_date=derivation_end,
                         )
-                else:
-                    (
+                    merged_daily_quality_rows = _merge_daily_rows(
                         persisted_quality_rows,
-                        persisted_feature_rows,
-                        persisted_performance_rows,
-                    ) = _load_persisted_daily_rows(
-                        repository,
-                        config,
-                        start_date=derivation_start,
-                        end_date=derivation_end,
+                        daily_quality_profile_rows,
+                        key_fields=("profile_date",),
                     )
-                merged_daily_quality_rows = _merge_daily_rows(
-                    persisted_quality_rows,
-                    daily_quality_profile_rows,
-                    key_fields=("profile_date",),
+                    merged_daily_feature_rows = _merge_daily_rows(
+                        persisted_feature_rows,
+                        daily_feature_profile_rows,
+                        key_fields=("profile_date", "feature_name"),
+                    )
+                    merged_daily_performance_rows = _merge_daily_rows(
+                        persisted_performance_rows,
+                        daily_performance_profile_rows,
+                        key_fields=("profile_date", "feature_name", "bin_label", "metric_name"),
+                    )
+                derived_result = derive_refresh_result_from_daily_profiles(
+                    config=config,
+                    metadata_list=metadata_list,
+                    daily_quality_profile_rows=merged_daily_quality_rows,
+                    daily_feature_profile_rows=merged_daily_feature_rows,
+                    daily_performance_profile_rows=merged_daily_performance_rows,
+                    daily_class_quality_profile_rows=daily_class_quality_profile_rows,
+                    daily_class_feature_profile_rows=daily_class_feature_profile_rows,
+                    daily_label_metric_rows=daily_label_metric_rows,
+                    computed_at=computed_at_text,
+                    prior_open_incidents=prior_open_incidents,
+                    include_drift_quality=include_drift_quality,
+                    include_performance=include_performance,
                 )
-                merged_daily_feature_rows = _merge_daily_rows(
-                    persisted_feature_rows,
-                    daily_feature_profile_rows,
-                    key_fields=("profile_date", "feature_name"),
-                )
-                merged_daily_performance_rows = _merge_daily_rows(
-                    persisted_performance_rows,
-                    daily_performance_profile_rows,
-                    key_fields=("profile_date", "feature_name", "bin_label", "metric_name"),
-                )
-            derived_result = derive_refresh_result_from_daily_profiles(
-                config=config,
-                metadata_list=metadata_list,
-                daily_quality_profile_rows=merged_daily_quality_rows,
-                daily_feature_profile_rows=merged_daily_feature_rows,
-                daily_performance_profile_rows=merged_daily_performance_rows,
-                daily_class_quality_profile_rows=daily_class_quality_profile_rows,
-                daily_class_feature_profile_rows=daily_class_feature_profile_rows,
-                daily_label_metric_rows=daily_label_metric_rows,
-                computed_at=computed_at_text,
-                prior_open_incidents=prior_open_incidents,
-                include_drift_quality=include_drift_quality,
-                include_performance=include_performance,
+
+            result = replace(
+                derived_result,
+                quality_rows=quality_rows,
+                incident_rows=[] if is_interior_gap_heal else derived_result.incident_rows,
+                incident_history_rows=(
+                    [] if is_interior_gap_heal else derived_result.incident_history_rows
+                ),
+                daily_quality_profile_rows=(
+                    daily_quality_profile_rows or derived_result.daily_quality_profile_rows
+                ),
+                daily_class_quality_profile_rows=(
+                    daily_class_quality_profile_rows
+                    or derived_result.daily_class_quality_profile_rows
+                ),
+                daily_feature_profile_rows=(
+                    daily_feature_profile_rows or derived_result.daily_feature_profile_rows
+                ),
+                daily_class_feature_profile_rows=(
+                    daily_class_feature_profile_rows
+                    or derived_result.daily_class_feature_profile_rows
+                ),
+                daily_performance_profile_rows=(
+                    daily_performance_profile_rows or derived_result.daily_performance_profile_rows
+                ),
+                daily_label_metric_rows=(
+                    daily_label_metric_rows or derived_result.daily_label_metric_rows
+                ),
+                performance_bin_specs=performance_bin_specs or derived_result.performance_bin_specs,
             )
 
-        result = replace(
-            derived_result,
-            quality_rows=quality_rows,
-            incident_rows=[] if is_interior_gap_heal else derived_result.incident_rows,
-            incident_history_rows=(
-                [] if is_interior_gap_heal else derived_result.incident_history_rows
-            ),
-            daily_quality_profile_rows=(
-                daily_quality_profile_rows or derived_result.daily_quality_profile_rows
-            ),
-            daily_class_quality_profile_rows=(
-                daily_class_quality_profile_rows or derived_result.daily_class_quality_profile_rows
-            ),
-            daily_feature_profile_rows=(
-                daily_feature_profile_rows or derived_result.daily_feature_profile_rows
-            ),
-            daily_class_feature_profile_rows=(
-                daily_class_feature_profile_rows or derived_result.daily_class_feature_profile_rows
-            ),
-            daily_performance_profile_rows=(
-                daily_performance_profile_rows or derived_result.daily_performance_profile_rows
-            ),
-            daily_label_metric_rows=(
-                daily_label_metric_rows or derived_result.daily_label_metric_rows
-            ),
-            performance_bin_specs=performance_bin_specs or derived_result.performance_bin_specs,
-        )
+            if not any(
+                (
+                    result.drift_rows,
+                    result.quality_rows,
+                    result.performance_rows,
+                    result.incident_rows,
+                    result.incident_history_rows,
+                    result.window_rows,
+                    result.daily_label_metric_rows,
+                    result.daily_performance_profile_rows,
+                    result.daily_class_quality_profile_rows,
+                    result.daily_class_feature_profile_rows,
+                )
+            ):
+                return _finish_skipped("No comparable windows available.")
 
-        if not any(
-            (
-                result.drift_rows,
-                result.quality_rows,
-                result.performance_rows,
-                result.incident_rows,
-                result.incident_history_rows,
-                result.window_rows,
-                result.daily_label_metric_rows,
-                result.daily_performance_profile_rows,
-                result.daily_class_quality_profile_rows,
-                result.daily_class_feature_profile_rows,
-            )
-        ):
-            _complete_refresh_run(
+            _begin_stage("persistence_ms")
+            if not _verify_refresh_lease(
+                repository,
+                model_key=config.model_key,
+                run_id=lease_run_id,
+                owner_revision=owner_revision,
+            ):
+                raise _LeaseLostError(
+                    f"Refresh lease ownership lost before persisting results for "
+                    f"{config.model_key} (run_id={run_id}, revision={owner_revision})."
+                )
+            generation_id = run_id
+            if target.scope == "bootstrap":
+                repository.replace_all_refresh_results(
+                    config.model_key, result, source_run_id=generation_id
+                )
+            else:
+                repository.append_refresh_result(
+                    config.model_key, result, source_run_id=generation_id
+                )
+
+            if not _verify_refresh_lease(
+                repository,
+                model_key=config.model_key,
+                run_id=lease_run_id,
+                owner_revision=owner_revision,
+            ):
+                raise _LeaseLostError(
+                    f"Refresh lease ownership lost before publishing results for "
+                    f"{config.model_key} (run_id={run_id}, revision={owner_revision})."
+                )
+
+            confirmed = _complete_refresh_run(
                 repository,
                 run_id,
-                status="skipped",
-                error_message="No comparable windows available.",
+                status="completed",
+                window_count=len(result.window_rows),
+                drift_row_count=len(result.drift_rows),
+                quality_row_count=len(result.quality_rows),
+                performance_row_count=len(result.performance_rows),
+                incident_row_count=len(result.incident_rows),
+                generation_id=generation_id,
+                publish=True,
                 **_timing_kwargs(),
             )
-            _upsert_runtime_state(
-                repository,
-                _schedule_state_after_skip(
-                    config,
-                    running_state,
-                    scope=target.scope,
-                    completed_at=_utc_now(),
-                    message="No comparable windows available.",
-                ),
+            if not confirmed:
+                raise _PublicationNotConfirmedError(
+                    f"Refresh publication was not confirmed for {config.model_key} "
+                    f"(run_id={run_id}); run ownership may have been lost or run was already "
+                    "terminated."
+                )
+            published = True
+        except Exception as error:
+            if published:
+                raise
+            completed_at = _utc_now()
+            error_text = str(error)
+            lease_lost = isinstance(error, _LeaseLostError)
+            publication_unconfirmed = isinstance(error, _PublicationNotConfirmedError)
+            marked_failed = False
+            if run_id and not publication_unconfirmed:
+                try:
+                    marked_failed = _complete_refresh_run(
+                        repository,
+                        run_id,
+                        status="failed",
+                        error_message=error_text,
+                        **_timing_kwargs(),
+                    )
+                except Exception as bookkeeping_error:
+                    logger.warning(
+                        "Failed to record failed refresh run %s for %s: %s",
+                        run_id,
+                        config.model_key,
+                        bookkeeping_error,
+                    )
+            should_record_failure = (
+                not lease_lost and not publication_unconfirmed and (run_id is None or marked_failed)
             )
+            if should_record_failure:
+                try:
+                    failure_state = _schedule_state_after_failure(
+                        running_state,
+                        completed_at=completed_at,
+                        error_message=error_text,
+                    )
+                    _upsert_runtime_state(
+                        repository,
+                        failure_state,
+                        expected_owner_run_id=owner_guard_run_id,
+                        expected_owner_revision=owner_revision,
+                    )
+                except Exception as bookkeeping_error:
+                    logger.warning(
+                        "Failed to update monitor runtime state after failure of %s for %s: %s",
+                        run_id,
+                        config.model_key,
+                        bookkeeping_error,
+                    )
             return MonitorRefreshResult(
                 model_key=config.model_key,
                 scope=target.scope,
-                status="skipped",
+                status="failed",
                 counts=RefreshCounts(
-                    models=0, drift_rows=0, quality_rows=0, performance_rows=0, incident_rows=0
+                    models=0,
+                    drift_rows=0,
+                    quality_rows=0,
+                    performance_rows=0,
+                    incident_rows=0,
+                    failed_models=1,
                 ),
+                error=error_text,
                 run_id=run_id,
             )
 
-        _begin_stage("persistence_ms")
-        generation_id = run_id
-        if target.scope == "bootstrap":
-            repository.replace_all_refresh_results(
-                config.model_key, result, source_run_id=generation_id
-            )
-        else:
-            repository.append_refresh_result(config.model_key, result, source_run_id=generation_id)
-
-        _complete_refresh_run(
-            repository,
-            run_id,
-            status="completed",
-            window_count=len(result.window_rows),
-            drift_row_count=len(result.drift_rows),
-            quality_row_count=len(result.quality_rows),
-            performance_row_count=len(result.performance_rows),
-            incident_row_count=len(result.incident_rows),
-            generation_id=generation_id,
-            publish=True,
-            **_timing_kwargs(),
-        )
-        published = True
-    except Exception as error:
-        if published:
-            raise
-        completed_at = _utc_now()
-        error_text = str(error)
-        if run_id:
+        post_publish_errors: list[str] = []
+        prune_generations = getattr(repository, "prune_published_generations", None)
+        if callable(prune_generations):
             try:
-                _complete_refresh_run(
-                    repository,
-                    run_id,
-                    status="failed",
-                    error_message=error_text,
-                    **_timing_kwargs(),
-                )
-            except Exception as bookkeeping_error:
+                prune_generations(config.model_key, keep=2)
+            except Exception as error:
                 logger.warning(
-                    "Failed to record failed refresh run %s for %s: %s",
-                    run_id,
+                    "Failed to prune older published generations for %s after publish of %s: %s",
                     config.model_key,
-                    bookkeeping_error,
+                    run_id,
+                    error,
                 )
-        try:
-            failure_state = _schedule_state_after_failure(
-                running_state,
-                completed_at=completed_at,
-                error_message=error_text,
-            )
-            _upsert_runtime_state(repository, failure_state)
-        except Exception as bookkeeping_error:
-            logger.warning(
-                "Failed to update monitor runtime state after failure of %s for %s: %s",
-                run_id,
-                config.model_key,
-                bookkeeping_error,
-            )
-        return MonitorRefreshResult(
-            model_key=config.model_key,
-            scope=target.scope,
-            status="failed",
-            counts=RefreshCounts(
-                models=0,
-                drift_rows=0,
-                quality_rows=0,
-                performance_rows=0,
-                incident_rows=0,
-                failed_models=1,
-            ),
-            error=error_text,
-            run_id=run_id,
-        )
+                post_publish_errors.append(f"prune_published_generations: {error}")
 
-    post_publish_errors: list[str] = []
-    prune_generations = getattr(repository, "prune_published_generations", None)
-    if callable(prune_generations):
+        completed_at = _utc_now()
         try:
-            prune_generations(config.model_key, keep=2)
+            _upsert_runtime_state(
+                repository,
+                _schedule_state_after_success(
+                    config,
+                    running_state,
+                    scope=target.scope,
+                    completed_at=completed_at,
+                    label_watermark=(
+                        captured_label_watermark
+                        if include_performance and config.has_labels
+                        else None
+                    ),
+                ),
+                expected_owner_run_id=owner_guard_run_id,
+                expected_owner_revision=owner_revision,
+            )
         except Exception as error:
             logger.warning(
-                "Failed to prune older published generations for %s after publish of %s: %s",
+                "Failed to update monitor runtime state for %s after publish of %s: %s",
                 config.model_key,
                 run_id,
                 error,
             )
-            post_publish_errors.append(f"prune_published_generations: {error}")
+            post_publish_errors.append(f"upsert_monitor_runtime_state: {error}")
 
-    completed_at = _utc_now()
-    try:
-        _upsert_runtime_state(
-            repository,
-            _schedule_state_after_success(
-                config,
-                running_state,
-                scope=target.scope,
-                completed_at=completed_at,
-                label_watermark=(
-                    captured_label_watermark if include_performance and config.has_labels else None
-                ),
+        return MonitorRefreshResult(
+            model_key=config.model_key,
+            scope=target.scope,
+            status="completed",
+            counts=RefreshCounts(
+                models=1,
+                drift_rows=len(result.drift_rows),
+                quality_rows=len(result.quality_rows),
+                performance_rows=len(result.performance_rows),
+                incident_rows=len(result.incident_rows),
             ),
+            run_id=run_id,
+            post_publish_errors=tuple(post_publish_errors),
         )
-    except Exception as error:
-        logger.warning(
-            "Failed to update monitor runtime state for %s after publish of %s: %s",
-            config.model_key,
-            run_id,
-            error,
-        )
-        post_publish_errors.append(f"upsert_monitor_runtime_state: {error}")
-
-    return MonitorRefreshResult(
-        model_key=config.model_key,
-        scope=target.scope,
-        status="completed",
-        counts=RefreshCounts(
-            models=1,
-            drift_rows=len(result.drift_rows),
-            quality_rows=len(result.quality_rows),
-            performance_rows=len(result.performance_rows),
-            incident_rows=len(result.incident_rows),
-        ),
-        run_id=run_id,
-        post_publish_errors=tuple(post_publish_errors),
-    )
+    finally:
+        if owner_revision is not None:
+            _release_refresh_lease_safely(
+                repository,
+                model_key=config.model_key,
+                run_id=lease_run_id,
+                owner_revision=owner_revision,
+            )
+        if in_process_lock_handle is not None:
+            _release_in_process_model_lock(*in_process_lock_handle)
 
 
 def _close_worker_repository(

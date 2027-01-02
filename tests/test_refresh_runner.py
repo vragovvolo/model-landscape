@@ -6,6 +6,8 @@ result aggregation — the orchestration heart of the refresh system.
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -1123,3 +1125,800 @@ class TestRefreshStageTimingTelemetry:
         assert len(repo.completed_runs) == 1
         assert repo.completed_runs[0]["status"] == "completed"
         assert repo.completed_runs[0]["publish"] is True
+
+
+# ---------------------------------------------------------------------------
+# Verified publication, startup cleanup, and per-model lease ownership tests
+# ---------------------------------------------------------------------------
+
+
+class _LeaseBackedRepository:
+    """Thread-safe repository double implementing per-model lease & conditional run transitions."""
+
+    def __init__(
+        self,
+        configs: list[MonitorConfig],
+        frames: dict[str, pd.DataFrame],
+        *,
+        runtime_states: dict[str, MonitorRuntimeState] | None = None,
+    ) -> None:
+        self.configs = list(configs)
+        self.frames = dict(frames)
+        self._lock = threading.RLock()
+        self.runtime_states: dict[str, MonitorRuntimeState] = dict(runtime_states or {})
+        self.leases: dict[str, dict[str, object]] = {}
+        self.runs: dict[str, dict[str, object]] = {}
+        self.started_run_ids: list[str] = []
+        self.completed_calls: list[dict[str, object]] = []
+        self.published_generations: list[tuple[str, str]] = []
+        self.replaced_calls: list[tuple[str, str | None]] = []
+        self.appended_calls: list[tuple[str, str | None]] = []
+        self.prune_calls: list[tuple[str, int]] = []
+        self.sync_calls = 0
+        self.release_calls: list[tuple[str, str, int | None]] = []
+        self.upserted_states: list[MonitorRuntimeState] = []
+
+    def list_monitor_configs(self, status: str = "active") -> list[MonitorConfig]:
+        assert status == "active"
+        return list(self.configs)
+
+    def list_monitor_runtime_states(self, model_keys: list[str]) -> dict[str, MonitorRuntimeState]:
+        with self._lock:
+            return {
+                key: self.runtime_states[key] for key in model_keys if key in self.runtime_states
+            }
+
+    def get_monitor_runtime_state(self, model_key: str) -> MonitorRuntimeState | None:
+        with self._lock:
+            return self.runtime_states.get(model_key)
+
+    def upsert_monitor_runtime_state(
+        self,
+        state: MonitorRuntimeState,
+        *,
+        expected_owner_run_id: str | None = None,
+        expected_owner_revision: int | None = None,
+    ) -> None:
+        with self._lock:
+            lease = self.leases.get(state.model_key)
+            if expected_owner_run_id is not None and lease is not None:
+                cur_owner = str(lease.get("owner_run_id") or "")
+                cur_rev = lease.get("owner_revision")
+                if expected_owner_revision is not None:
+                    expected_rev = int(expected_owner_revision)
+                    allowed = (
+                        cur_owner == expected_owner_run_id
+                        and cur_rev is not None
+                        and int(cur_rev) == expected_rev
+                    )
+                else:
+                    allowed = not cur_owner or cur_owner == expected_owner_run_id
+                if not allowed:
+                    return
+            self.runtime_states[state.model_key] = state
+            self.upserted_states.append(state)
+
+    def acquire_refresh_lease(
+        self,
+        *,
+        model_key: str,
+        run_id: str,
+        lease_seconds: int,
+        now: str | None = None,
+    ) -> int | None:
+        now_ts = pd.Timestamp(now) if now else pd.Timestamp.now(tz="UTC")
+        if now_ts.tzinfo is None:
+            now_ts = now_ts.tz_localize("UTC")
+        expires_ts = now_ts + timedelta(seconds=max(int(lease_seconds), 1))
+        with self._lock:
+            lease = self.leases.get(model_key)
+            if lease is None:
+                self.leases[model_key] = {
+                    "owner_run_id": run_id,
+                    "owner_revision": 1,
+                    "lease_expires_at": expires_ts,
+                }
+                return 1
+            cur_owner = str(lease.get("owner_run_id") or "")
+            cur_exp = lease.get("lease_expires_at")
+            if (
+                not cur_owner
+                or cur_owner == run_id
+                or cur_exp is None
+                or pd.Timestamp(cur_exp) <= now_ts
+            ):
+                next_rev = int(lease.get("owner_revision") or 0) + 1
+                lease["owner_run_id"] = run_id
+                lease["owner_revision"] = next_rev
+                lease["lease_expires_at"] = expires_ts
+                return next_rev
+            return None
+
+    def verify_refresh_lease(
+        self,
+        *,
+        model_key: str,
+        run_id: str,
+        owner_revision: int,
+        now: str | None = None,
+    ) -> bool:
+        now_ts = pd.Timestamp(now) if now else pd.Timestamp.now(tz="UTC")
+        if now_ts.tzinfo is None:
+            now_ts = now_ts.tz_localize("UTC")
+        with self._lock:
+            lease = self.leases.get(model_key)
+            if lease is None:
+                return False
+            if str(lease.get("owner_run_id") or "") != run_id:
+                return False
+            if int(lease.get("owner_revision") or 0) != int(owner_revision):
+                return False
+            cur_exp = lease.get("lease_expires_at")
+            if cur_exp is None or pd.Timestamp(cur_exp) <= now_ts:
+                return False
+            return True
+
+    def release_refresh_lease(
+        self,
+        *,
+        model_key: str,
+        run_id: str,
+        owner_revision: int | None = None,
+    ) -> None:
+        with self._lock:
+            self.release_calls.append((model_key, run_id, owner_revision))
+            lease = self.leases.get(model_key)
+            if lease is None:
+                return
+            if str(lease.get("owner_run_id") or "") != run_id:
+                return
+            current_revision = int(lease.get("owner_revision") or 0)
+            if owner_revision is not None and current_revision > int(owner_revision):
+                return
+            lease["owner_run_id"] = ""
+            lease["owner_revision"] = current_revision + 1
+            lease["lease_expires_at"] = None
+
+    def has_running_refresh_run(self, model_key: str) -> bool:
+        with self._lock:
+            return any(
+                row["model_key"] == model_key and row["status"] == "running"
+                for row in self.runs.values()
+            )
+
+    def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
+        del model_key
+        return set()
+
+    def get_current_incident_state(
+        self, model_key: str
+    ) -> dict[tuple[str, str, str], dict[str, object]]:
+        del model_key
+        return {}
+
+    def load_monitor_frame(
+        self,
+        config: MonitorConfig,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        feature_columns: tuple[str, ...] | None = None,
+        sample_rows_per_day: int | None = None,
+        max_total_rows: int | None = None,
+    ) -> pd.DataFrame:
+        del feature_columns, sample_rows_per_day, max_total_rows
+        frame = self.frames[config.model_key].copy()
+        dates = pd.to_datetime(frame["event_ts"]).dt.date
+        if start_date:
+            frame = frame[dates >= pd.Timestamp(start_date).date()]
+        if end_date:
+            frame = frame[dates <= pd.Timestamp(end_date).date()]
+        return frame.reset_index(drop=True)
+
+    def start_refresh_run(
+        self,
+        *,
+        model_key: str,
+        requested_mode: str,
+        run_kind: str,
+        scope: str = "bootstrap",
+        scheduled_at: str | None = None,
+        run_id: str | None = None,
+        **kwargs: object,
+    ) -> str:
+        del requested_mode, run_kind, scheduled_at, kwargs
+        with self._lock:
+            resolved_id = str(run_id or "").strip() or f"run-{len(self.started_run_ids) + 1}"
+            self.started_run_ids.append(resolved_id)
+            self.runs[resolved_id] = {
+                "run_id": resolved_id,
+                "model_key": model_key,
+                "scope": scope,
+                "status": "running",
+                "generation_id": "",
+                "published_at": None,
+                "error_message": "",
+            }
+            return resolved_id
+
+    def complete_refresh_run(self, run_id: str, **kwargs: object) -> bool:
+        with self._lock:
+            payload: dict[str, object] = {"run_id": run_id, **kwargs}
+            self.completed_calls.append(payload)
+            row = self.runs.get(run_id)
+            if row is None:
+                return False
+            status = str(kwargs.get("status") or "")
+            publish = bool(kwargs.get("publish", False))
+            generation_id = str(kwargs.get("generation_id") or "")
+            error_message = str(kwargs.get("error_message") or "")
+            if row["status"] == "running":
+                row["status"] = status
+                row["error_message"] = error_message
+                row["generation_id"] = generation_id
+                if publish and status == "completed":
+                    row["published_at"] = "2026-01-20T12:00:00+00:00"
+                    self.published_generations.append((str(row["model_key"]), generation_id))
+            if publish and status == "completed":
+                return (
+                    row["status"] == "completed"
+                    and str(row["generation_id"]) == generation_id
+                    and bool(row["published_at"])
+                )
+            if status == "failed":
+                return row["status"] == "failed" and (
+                    not error_message or str(row["error_message"]) == error_message
+                )
+            return row["status"] == status
+
+    def replace_all_refresh_results(
+        self, model_key: str, result: RefreshResult, source_run_id: str | None = None
+    ) -> None:
+        del result
+        with self._lock:
+            self.replaced_calls.append((model_key, source_run_id))
+
+    def append_refresh_result(
+        self, model_key: str, result: RefreshResult, source_run_id: str | None = None
+    ) -> None:
+        del result
+        with self._lock:
+            self.appended_calls.append((model_key, source_run_id))
+
+    def prune_published_generations(self, model_key: str, *, keep: int = 2) -> None:
+        with self._lock:
+            self.prune_calls.append((model_key, keep))
+
+    def _sync_read_model(self) -> None:
+        with self._lock:
+            self.sync_calls += 1
+
+
+class TestVerifiedPublicationAndStaleReconciliation:
+    def test_unconfirmed_publication_fails_without_pruning_syncing_or_marking_completed(
+        self,
+    ) -> None:
+        config = _labeled_bootstrap_config("unconfirmed_model")
+
+        class _UnconfirmedPublishRepo(_LeaseBackedRepository):
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> bool:
+                if kwargs.get("publish"):
+                    # Simulate stale-run cleanup terminating the run right before publish.
+                    self.runs[run_id]["status"] = "failed"
+                    self.runs[run_id]["error_message"] = (
+                        "Marked failed after exceeding stale-run timeout."
+                    )
+                    self.runtime_states[config.model_key] = MonitorRuntimeState(
+                        model_key=config.model_key,
+                        bootstrap_status="completed",
+                        last_run_status="completed",
+                        last_run_completed_at="2026-01-20T12:05:00+00:00",
+                    )
+                return super().complete_refresh_run(run_id, **kwargs)
+
+        frame = _four_day_classification_frame()
+        repo = _UnconfirmedPublishRepo([config], {config.model_key: frame})
+
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.failed_models == 1
+        assert batch.models == 0
+        assert batch.succeeded_models == 0
+        assert batch.results[0].status == "failed"
+        assert "not confirmed" in str(batch.results[0].error).lower()
+        assert repo.prune_calls == []
+        assert repo.sync_calls == 0
+        assert repo.published_generations == []
+        # Must not call complete_refresh_run a second time with status="failed".
+        assert len(repo.completed_calls) == 1
+        assert repo.completed_calls[0]["publish"] is True
+        # Must not clobber the newer runtime state with completed or stale failure.
+        final_state = repo.runtime_states[config.model_key]
+        assert final_state.last_run_status == "completed"
+        assert final_state.last_run_completed_at == "2026-01-20T12:05:00+00:00"
+        # Lease must still be released cleanly in finally.
+        assert repo.leases[config.model_key]["owner_run_id"] == ""
+
+    def test_stale_run_reconciliation_skips_runtime_state_when_complete_returns_false(self) -> None:
+        now = pd.Timestamp("2026-01-20T12:00:00+00:00")
+        existing_state = MonitorRuntimeState(
+            model_key="raced_model",
+            bootstrap_status="completed",
+            last_run_status="running",
+            last_run_started_at="2026-01-20T04:00:00+00:00",
+            consecutive_failures=0,
+        )
+
+        class _RacedStaleRepo:
+            def __init__(self) -> None:
+                self.upserts: list[MonitorRuntimeState] = []
+                self.releases: list[tuple[str, str]] = []
+
+            def get_stale_running_refresh_runs(
+                self, started_before: str
+            ) -> list[dict[str, object]]:
+                assert started_before
+                return [
+                    {
+                        "run_id": "run-raced",
+                        "model_key": "raced_model",
+                        "started_at": "2026-01-20T04:00:00+00:00",
+                    }
+                ]
+
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> bool:
+                assert run_id == "run-raced"
+                assert kwargs["status"] == "failed"
+                return False
+
+            def get_monitor_runtime_state(self, model_key: str) -> MonitorRuntimeState | None:
+                assert model_key == "raced_model"
+                return existing_state
+
+            def upsert_monitor_runtime_state(self, state: MonitorRuntimeState, **kwargs) -> None:
+                del kwargs
+                self.upserts.append(state)
+
+            def release_refresh_lease(self, *, model_key: str, run_id: str, **kwargs) -> None:
+                del kwargs
+                self.releases.append((model_key, run_id))
+
+        repo = _RacedStaleRepo()
+        _reconcile_stale_running_runs(repo, now)  # type: ignore[arg-type]
+
+        assert repo.upserts == []
+        assert repo.releases == []
+
+    def test_publish_readback_exception_after_commit_preserves_runtime_state(self) -> None:
+        config = _labeled_bootstrap_config("readback_error_model")
+
+        class _ReadbackErrorAfterCommitRepo(_LeaseBackedRepository):
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> bool:
+                if kwargs.get("publish"):
+                    # Commit the publish transition, then fail during read-back confirmation.
+                    super().complete_refresh_run(run_id, **kwargs)
+                    raise RuntimeError("transient read-back verification timeout")
+                return super().complete_refresh_run(run_id, **kwargs)
+
+        frame = _four_day_classification_frame()
+        repo = _ReadbackErrorAfterCommitRepo([config], {config.model_key: frame})
+
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.failed_models == 1
+        assert batch.models == 0
+        run_id = batch.results[0].run_id
+        assert run_id is not None
+        # The committed publish in refresh_runs remains completed, and the except block's
+        # conditional failed transition returned False, so runtime_state was NOT overwritten
+        # with failed + backoff.
+        assert repo.runs[run_id]["status"] == "completed"
+        assert repo.published_generations == [(config.model_key, run_id)]
+        final_state = repo.runtime_states[config.model_key]
+        assert final_state.last_run_status == "running"
+        assert final_state.backoff_until is None
+        assert final_state.consecutive_failures == 0
+        assert repo.leases[config.model_key]["owner_run_id"] == ""
+
+
+class TestStartupFailureCleanup:
+    def test_startup_runtime_state_failure_marks_run_failed_releases_lease_and_allows_retry(
+        self,
+    ) -> None:
+        config = _labeled_bootstrap_config("startup_fail_model")
+
+        class _InitialRunningUpsertFailureRepo(_LeaseBackedRepository):
+            def __init__(self) -> None:
+                super().__init__([config], {config.model_key: _four_day_classification_frame()})
+                self.fail_initial_running_upsert = True
+
+            def upsert_monitor_runtime_state(
+                self,
+                state: MonitorRuntimeState,
+                *,
+                expected_owner_run_id: str | None = None,
+                expected_owner_revision: int | None = None,
+            ) -> None:
+                if self.fail_initial_running_upsert and state.last_run_status == "running":
+                    self.fail_initial_running_upsert = False
+                    raise RuntimeError("warehouse unavailable while marking running state")
+                super().upsert_monitor_runtime_state(
+                    state,
+                    expected_owner_run_id=expected_owner_run_id,
+                    expected_owner_revision=expected_owner_revision,
+                )
+
+        repo = _InitialRunningUpsertFailureRepo()
+        original_backoff = settings.refresh_failure_backoff_minutes
+        object.__setattr__(settings, "refresh_failure_backoff_minutes", 0)
+        try:
+            first_batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+            assert first_batch.failed_models == 1
+            assert first_batch.models == 0
+            first_result = first_batch.results[0]
+            assert first_result.status == "failed"
+            assert first_result.run_id is not None
+            assert first_result.error == "warehouse unavailable while marking running state"
+            # Run row must be marked failed, never left orphaned as 'running'.
+            assert repo.runs[first_result.run_id]["status"] == "failed"
+            assert repo.has_running_refresh_run(config.model_key) is False
+            # Lease must be released so an immediate retry can run.
+            assert repo.leases[config.model_key]["owner_run_id"] == ""
+
+            retry_batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+            assert retry_batch.succeeded_models == 1
+            assert retry_batch.models == 1
+            assert retry_batch.failed_models == 0
+            assert len(repo.published_generations) == 1
+        finally:
+            object.__setattr__(settings, "refresh_failure_backoff_minutes", original_backoff)
+
+    def test_startup_runtime_state_failure_preserves_original_error_when_cleanup_bookkeeping_fails(
+        self,
+    ) -> None:
+        config = _labeled_bootstrap_config("startup_double_fail_model")
+
+        class _StartupBookkeepingFailureRepo(_LeaseBackedRepository):
+            def upsert_monitor_runtime_state(
+                self,
+                state: MonitorRuntimeState,
+                *,
+                expected_owner_run_id: str | None = None,
+                expected_owner_revision: int | None = None,
+            ) -> None:
+                del expected_owner_run_id, expected_owner_revision
+                if state.last_run_status == "running":
+                    raise RuntimeError("original running state write error")
+                raise RuntimeError("secondary failure runtime state error")
+
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> bool:
+                del run_id, kwargs
+                raise RuntimeError("secondary complete_refresh_run error")
+
+            def release_refresh_lease(
+                self,
+                *,
+                model_key: str,
+                run_id: str,
+                owner_revision: int | None = None,
+            ) -> None:
+                self.release_calls.append((model_key, run_id, owner_revision))
+                raise RuntimeError("secondary lease release error")
+
+        repo = _StartupBookkeepingFailureRepo(
+            [config], {config.model_key: _four_day_classification_frame()}
+        )
+
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.failed_models == 1
+        assert batch.results[0].status == "failed"
+        assert batch.results[0].run_id is not None
+        assert batch.results[0].error == "original running state write error"
+        assert len(repo.release_calls) == 1
+
+    def test_start_refresh_run_failure_releases_acquired_lease(self) -> None:
+        config = _labeled_bootstrap_config("start_run_fail_model")
+
+        class _FailingStartRunRepo(_LeaseBackedRepository):
+            def start_refresh_run(self, **kwargs: object) -> str:
+                del kwargs
+                raise RuntimeError("refresh_runs insert failed")
+
+        frame = _four_day_classification_frame()
+        repo = _FailingStartRunRepo([config], {config.model_key: frame})
+
+        batch = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+
+        assert batch.failed_models == 1
+        assert batch.results[0].run_id is None
+        assert batch.results[0].error == "refresh_runs insert failed"
+        assert repo.leases[config.model_key]["owner_run_id"] == ""
+        assert len(repo.release_calls) == 1
+
+
+class TestPerModelLeaseOwnershipAndConcurrency:
+    def test_concurrent_refresh_same_monitor_excludes_second_worker_with_lease(self) -> None:
+        config = _labeled_bootstrap_config("concurrent_leased_model")
+        select_barrier = threading.Barrier(2, timeout=5.0)
+        loser_finished = threading.Event()
+
+        class _ConcurrentLeaseRepo(_LeaseBackedRepository):
+            def has_running_refresh_run(self, model_key: str) -> bool:
+                running = super().has_running_refresh_run(model_key)
+                select_barrier.wait()
+                return running
+
+            def load_monitor_frame(self, *args, **kwargs) -> pd.DataFrame:
+                loser_finished.wait(timeout=5.0)
+                return super().load_monitor_frame(*args, **kwargs)
+
+        frame = _four_day_classification_frame()
+        repo = _ConcurrentLeaseRepo([config], {config.model_key: frame})
+
+        def _worker() -> RefreshBatchResult:
+            try:
+                return run_refresh_cycle(
+                    repo,  # type: ignore[arg-type]
+                    model_key=config.model_key,
+                    scope="bootstrap",
+                )
+            finally:
+                loser_finished.set()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f1 = executor.submit(_worker)
+            f2 = executor.submit(_worker)
+            batches = [f1.result(timeout=10.0), f2.result(timeout=10.0)]
+
+        assert sum(batch.succeeded_models for batch in batches) == 1
+        assert sum(batch.skipped_models for batch in batches) == 1
+        assert sum(batch.failed_models for batch in batches) == 0
+        assert sum(batch.models for batch in batches) == 1
+        assert len(repo.started_run_ids) == 1
+        assert len(repo.published_generations) == 1
+        assert repo.leases[config.model_key]["owner_run_id"] == ""
+
+    def test_concurrent_refresh_same_monitor_excludes_second_worker_without_lease_api(self) -> None:
+        config = _labeled_bootstrap_config("concurrent_in_process_model")
+        select_barrier = threading.Barrier(2, timeout=5.0)
+        loser_finished = threading.Event()
+
+        class _NoLeaseConcurrentRepo(_RecordingDailyFactRepository):
+            def __init__(self) -> None:
+                super().__init__(config, _four_day_classification_frame())
+                self._lock = threading.Lock()
+
+            def has_running_refresh_run(self, model_key: str) -> bool:
+                del model_key
+                select_barrier.wait()
+                return False
+
+            def start_refresh_run(self, **kwargs: object) -> str:
+                with self._lock:
+                    return super().start_refresh_run(**kwargs)
+
+            def load_monitor_frame(self, *args, **kwargs) -> pd.DataFrame:
+                loser_finished.wait(timeout=5.0)
+                return super().load_monitor_frame(*args, **kwargs)
+
+            def complete_refresh_run(self, run_id: str, **kwargs: object) -> None:
+                with self._lock:
+                    super().complete_refresh_run(run_id, **kwargs)
+
+        repo = _NoLeaseConcurrentRepo()
+
+        def _worker() -> RefreshBatchResult:
+            try:
+                return run_refresh_cycle(
+                    repo,  # type: ignore[arg-type]
+                    model_key=config.model_key,
+                    scope="bootstrap",
+                )
+            finally:
+                loser_finished.set()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f1 = executor.submit(_worker)
+            f2 = executor.submit(_worker)
+            batches = [f1.result(timeout=10.0), f2.result(timeout=10.0)]
+
+        assert sum(batch.succeeded_models for batch in batches) == 1
+        assert sum(batch.skipped_models for batch in batches) == 1
+        assert sum(batch.failed_models for batch in batches) == 0
+        assert len(repo.replaced_results) == 1
+        assert len(repo.completed_runs) == 1
+
+    @pytest.mark.parametrize(
+        ("scope_a", "model_key_a", "scope_b", "model_key_b"),
+        [
+            ("bootstrap", "overlap_model", "drift_quality", ""),
+            ("performance_repair", "", "bootstrap", "overlap_model"),
+        ],
+    )
+    def test_overlapping_scopes_on_same_monitor_are_mutually_excluded(
+        self,
+        scope_a: str,
+        model_key_a: str,
+        scope_b: str,
+        model_key_b: str,
+    ) -> None:
+        config = _labeled_bootstrap_config("overlap_model")
+        due_state = MonitorRuntimeState(
+            model_key=config.model_key,
+            bootstrap_status="completed",
+            last_drift_refresh_at="2026-01-03T00:00:00+00:00",
+            last_performance_refresh_at="2026-01-03T00:00:00+00:00",
+            next_drift_due_at="2026-01-03T06:00:00+00:00",
+            next_performance_due_at="2026-01-03T06:00:00+00:00",
+        )
+        select_barrier = threading.Barrier(2, timeout=5.0)
+        loser_finished = threading.Event()
+
+        class _OverlappingScopeRepo(_LeaseBackedRepository):
+            def has_running_refresh_run(self, model_key: str) -> bool:
+                running = super().has_running_refresh_run(model_key)
+                select_barrier.wait()
+                return running
+
+            def load_monitor_frame(self, *args, **kwargs) -> pd.DataFrame:
+                loser_finished.wait(timeout=5.0)
+                return super().load_monitor_frame(*args, **kwargs)
+
+        repo = _OverlappingScopeRepo(
+            [config],
+            {config.model_key: _four_day_classification_frame()},
+            runtime_states={config.model_key: due_state},
+        )
+
+        def _worker(scope_name: str, key: str) -> RefreshBatchResult:
+            try:
+                return run_refresh_cycle(
+                    repo,  # type: ignore[arg-type]
+                    model_key=key,
+                    scope=scope_name,  # type: ignore[arg-type]
+                )
+            finally:
+                loser_finished.set()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f1 = executor.submit(_worker, scope_a, model_key_a)
+            f2 = executor.submit(_worker, scope_b, model_key_b)
+            batches = [f1.result(timeout=10.0), f2.result(timeout=10.0)]
+
+        assert sum(batch.succeeded_models for batch in batches) == 1
+        assert sum(batch.skipped_models for batch in batches) == 1
+        assert sum(batch.failed_models for batch in batches) == 0
+        assert len(repo.published_generations) == 1
+
+    def test_concurrent_refresh_different_monitors_run_in_parallel(self) -> None:
+        config_a = _labeled_bootstrap_config("parallel_model_a")
+        config_b = _labeled_bootstrap_config("parallel_model_b")
+        frame = _four_day_classification_frame()
+        parallel_barrier = threading.Barrier(2, timeout=5.0)
+
+        class _ParallelDifferentModelsRepo(_LeaseBackedRepository):
+            def load_monitor_frame(self, *args, **kwargs) -> pd.DataFrame:
+                parallel_barrier.wait()
+                return super().load_monitor_frame(*args, **kwargs)
+
+        repo = _ParallelDifferentModelsRepo(
+            [config_a, config_b],
+            {config_a.model_key: frame, config_b.model_key: frame},
+        )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            f_a = executor.submit(
+                run_refresh_cycle,
+                repo,  # type: ignore[arg-type]
+                model_key=config_a.model_key,
+                scope="bootstrap",
+            )
+            f_b = executor.submit(
+                run_refresh_cycle,
+                repo,  # type: ignore[arg-type]
+                model_key=config_b.model_key,
+                scope="bootstrap",
+            )
+            batch_a = f_a.result(timeout=10.0)
+            batch_b = f_b.result(timeout=10.0)
+
+        assert batch_a.succeeded_models == 1
+        assert batch_b.succeeded_models == 1
+        assert {key for key, _ in repo.published_generations} == {
+            "parallel_model_a",
+            "parallel_model_b",
+        }
+
+    @pytest.mark.parametrize("expire_stage", ["before_persistence", "before_publish"])
+    def test_expired_lease_takeover_fences_older_worker(
+        self, monkeypatch, expire_stage: str
+    ) -> None:
+        config = _labeled_bootstrap_config("fenced_model")
+        clock = {"now": pd.Timestamp("2026-01-20T12:00:00+00:00")}
+        monkeypatch.setattr(refresh_runner_module, "_utc_now", lambda: clock["now"])
+        original_stale = settings.refresh_stale_run_minutes
+        object.__setattr__(settings, "refresh_stale_run_minutes", 5)
+
+        try:
+            takeover_done = {"done": False}
+            worker2_batch_box: list[RefreshBatchResult] = []
+
+            class _ExpiredTakeoverRepo(_LeaseBackedRepository):
+                def _trigger_worker2_takeover(self) -> None:
+                    if takeover_done["done"]:
+                        return
+                    takeover_done["done"] = True
+                    # Advance past Worker 1's 5-minute lease and run Worker 2 cleanly.
+                    clock["now"] = pd.Timestamp("2026-01-20T12:10:00+00:00")
+                    worker2_batch = run_refresh_cycle(
+                        self,  # type: ignore[arg-type]
+                        model_key=config.model_key,
+                        scope="bootstrap",
+                    )
+                    worker2_batch_box.append(worker2_batch)
+
+                def has_running_refresh_run(self, model_key: str) -> bool:
+                    # Allow Worker 2 to enter _execute_target after Worker 1's lease expired.
+                    if takeover_done["done"]:
+                        return False
+                    return super().has_running_refresh_run(model_key)
+
+                def load_monitor_frame(self, *args, **kwargs) -> pd.DataFrame:
+                    frame = super().load_monitor_frame(*args, **kwargs)
+                    if expire_stage == "before_persistence":
+                        self._trigger_worker2_takeover()
+                    return frame
+
+                def replace_all_refresh_results(
+                    self,
+                    model_key: str,
+                    result: RefreshResult,
+                    source_run_id: str | None = None,
+                ) -> None:
+                    super().replace_all_refresh_results(
+                        model_key, result, source_run_id=source_run_id
+                    )
+                    if expire_stage == "before_publish":
+                        self._trigger_worker2_takeover()
+
+            repo = _ExpiredTakeoverRepo(
+                [config], {config.model_key: _four_day_classification_frame()}
+            )
+            worker1_batch = run_refresh_cycle(
+                repo,  # type: ignore[arg-type]
+                model_key=config.model_key,
+                scope="bootstrap",
+            )
+
+            assert len(worker2_batch_box) == 1
+            worker2_batch = worker2_batch_box[0]
+            assert worker2_batch.succeeded_models == 1
+            assert worker2_batch.models == 1
+
+            # Worker 1 was fenced out and failed cleanly without publishing or pruning.
+            assert worker1_batch.failed_models == 1
+            assert worker1_batch.models == 0
+            worker1_run_id = worker1_batch.results[0].run_id
+            worker2_run_id = worker2_batch.results[0].run_id
+            assert worker1_run_id is not None
+            assert worker2_run_id is not None
+            assert worker1_run_id != worker2_run_id
+
+            assert repo.runs[worker1_run_id]["status"] == "failed"
+            assert repo.runs[worker2_run_id]["status"] == "completed"
+            # Only Worker 2 published and pruned.
+            assert repo.published_generations == [(config.model_key, worker2_run_id)]
+            assert len(repo.prune_calls) == 1
+            if expire_stage == "before_persistence":
+                # Worker 1 never even wrote staged rows.
+                assert repo.replaced_calls == [(config.model_key, worker2_run_id)]
+            # Worker 2's completed runtime state was NOT clobbered by Worker 1.
+            final_state = repo.runtime_states[config.model_key]
+            assert final_state.bootstrap_status == "completed"
+            assert final_state.last_run_status == "completed"
+            assert final_state.consecutive_failures == 0
+            assert repo.leases[config.model_key]["owner_revision"] == 3
+        finally:
+            object.__setattr__(settings, "refresh_stale_run_minutes", original_stale)

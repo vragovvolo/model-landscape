@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from collections.abc import Callable
-from datetime import UTC
+from datetime import UTC, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -57,6 +58,8 @@ from model_landscape.services.warehouse import WarehouseConnection, get_warehous
 logger = logging.getLogger(__name__)
 
 _MAX_DAILY_HISTORY_DAYS = 400
+_LEASE_ACQUIRE_MAX_ATTEMPTS = 3
+_LEASE_ACQUIRE_RETRY_BASE_SECONDS = 0.05
 _REFRESH_RUN_TIMING_COLUMNS: tuple[str, ...] = (
     "source_metadata_ms",
     "daily_profiles_ms",
@@ -71,8 +74,13 @@ class PermanentDeleteUnsupportedError(RuntimeError):
 
 
 def _as_text(value: Any) -> str:
-    if value is None:
+    if value is None or value is pd.NA or value is pd.NaT:
         return ""
+    try:
+        if pd.api.types.is_scalar(value) and bool(pd.isna(value)):
+            return ""
+    except (TypeError, ValueError):
+        pass
     return str(value)
 
 
@@ -109,6 +117,26 @@ def _as_optional_int(value: Any) -> int | None:
     if numeric is None or not math.isfinite(numeric):
         return None
     return int(round(numeric))
+
+
+def _is_non_empty_timestamp(value: Any) -> bool:
+    if value is None or value is pd.NA or value is pd.NaT:
+        return False
+    try:
+        if pd.api.types.is_scalar(value) and bool(pd.isna(value)):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return bool(str(value).strip())
+
+
+def _parse_utc_timestamp(value: Any) -> pd.Timestamp | None:
+    if not _is_non_empty_timestamp(value):
+        return None
+    parsed = pd.to_datetime(value, errors="coerce", utc=True)
+    if pd.isna(parsed):
+        return None
+    return pd.Timestamp(parsed)
 
 
 def _normalize_refresh_run_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -286,6 +314,23 @@ def _is_not_found_error(error: Exception) -> bool:
 def _is_field_already_exists_error(error: Exception) -> bool:
     message = str(error).upper()
     return "FIELD_ALREADY_EXISTS" in message or "ALREADY EXISTS" in message
+
+
+_CONCURRENT_WRITE_ERROR_TOKENS = (
+    "CONCURRENTAPPENDEXCEPTION",
+    "CONCURRENTMODIFICATIONEXCEPTION",
+    "CONCURRENTDELETE",
+    "CONCURRENT_WRITE",
+    "CONCURRENTTRANSACTION",
+    "DELTA_CONCURRENT",
+    "METADATA_CHANGED",
+    "PROTOCOL_CHANGED",
+)
+
+
+def _is_concurrent_write_error(error: Exception) -> bool:
+    message = str(error).upper()
+    return any(token in message for token in _CONCURRENT_WRITE_ERROR_TOKENS)
 
 
 def _show_pattern_literal(value: str) -> str:
@@ -1327,7 +1372,7 @@ class ControlPlaneRepository:
             last_run_started_at=_as_text(row.get("last_run_started_at")) or None,
             last_run_completed_at=_as_text(row.get("last_run_completed_at")) or None,
             backoff_until=_as_text(row.get("backoff_until")) or None,
-            consecutive_failures=int(row.get("consecutive_failures", 0) or 0),
+            consecutive_failures=_as_optional_int(row.get("consecutive_failures")) or 0,
         )
 
     def list_monitor_runtime_states(
@@ -1358,7 +1403,65 @@ class ControlPlaneRepository:
         states = self.list_monitor_runtime_states([model_key])
         return states.get(model_key)
 
-    def upsert_monitor_runtime_state(self, state: MonitorRuntimeState) -> None:
+    def upsert_monitor_runtime_state(
+        self,
+        state: MonitorRuntimeState,
+        *,
+        expected_owner_run_id: str | None = None,
+        expected_owner_revision: int | None = None,
+    ) -> None:
+        if expected_owner_revision is not None and expected_owner_run_id is None:
+            raise ValueError("expected_owner_revision requires expected_owner_run_id.")
+        if expected_owner_run_id is not None:
+            if expected_owner_revision is not None:
+                where_clause = "WHERE model_key = %s AND owner_run_id = %s AND owner_revision = %s"
+                guard_params: tuple[object, ...] = (
+                    state.model_key,
+                    expected_owner_run_id,
+                    int(expected_owner_revision),
+                )
+            else:
+                where_clause = (
+                    "WHERE model_key = %s "
+                    "AND (owner_run_id = %s OR owner_run_id IS NULL OR owner_run_id = '')"
+                )
+                guard_params = (state.model_key, expected_owner_run_id)
+            self._warehouse.execute_params(
+                f"""
+                UPDATE {self._table_names.monitor_runtime_state}
+                SET
+                    bootstrap_status = %s,
+                    last_drift_refresh_at = CAST(%s AS TIMESTAMP),
+                    last_performance_refresh_at = CAST(%s AS TIMESTAMP),
+                    next_drift_due_at = CAST(%s AS TIMESTAMP),
+                    next_performance_due_at = CAST(%s AS TIMESTAMP),
+                    last_label_watermark = %s,
+                    last_run_status = %s,
+                    last_run_error = %s,
+                    last_run_started_at = CAST(%s AS TIMESTAMP),
+                    last_run_completed_at = CAST(%s AS TIMESTAMP),
+                    backoff_until = CAST(%s AS TIMESTAMP),
+                    consecutive_failures = %s
+                {where_clause}
+                """,
+                (
+                    state.bootstrap_status,
+                    state.last_drift_refresh_at,
+                    state.last_performance_refresh_at,
+                    state.next_drift_due_at,
+                    state.next_performance_due_at,
+                    state.last_label_watermark or "",
+                    state.last_run_status or "",
+                    state.last_run_error or "",
+                    state.last_run_started_at,
+                    state.last_run_completed_at,
+                    state.backoff_until,
+                    state.consecutive_failures,
+                    *guard_params,
+                ),
+            )
+            return
+
         self._warehouse.execute_params(
             f"""
             MERGE INTO {self._table_names.monitor_runtime_state} AS target
@@ -1423,6 +1526,197 @@ class ControlPlaneRepository:
                 state.backoff_until,
                 state.consecutive_failures,
             ),
+        )
+
+    def _read_refresh_lease_rows(self, model_key: str) -> pd.DataFrame:
+        return self._warehouse.query_params(
+            f"""
+            SELECT owner_run_id, owner_revision, lease_expires_at
+            FROM {self._table_names.monitor_runtime_state}
+            WHERE model_key = %s
+            """,
+            (model_key,),
+        )
+
+    def acquire_refresh_lease(
+        self,
+        *,
+        model_key: str,
+        run_id: str,
+        lease_seconds: int,
+        now: str | None = None,
+    ) -> int | None:
+        now_ts = _parse_utc_timestamp(now) or pd.Timestamp.now(tz=UTC)
+        now_iso = now_ts.isoformat(timespec="microseconds")
+        expires_iso = (now_ts + timedelta(seconds=max(int(lease_seconds), 1))).isoformat(
+            timespec="microseconds"
+        )
+        merge_sql = f"""
+            MERGE INTO {self._table_names.monitor_runtime_state} AS target
+            USING (
+                SELECT
+                    %s AS model_key,
+                    %s AS owner_run_id,
+                    CAST(%s AS TIMESTAMP) AS lease_expires_at,
+                    CAST(%s AS TIMESTAMP) AS now_ts
+            ) AS source
+            ON target.model_key = source.model_key
+            WHEN MATCHED AND (
+                target.owner_run_id IS NULL
+                OR target.owner_run_id = ''
+                OR target.owner_run_id = source.owner_run_id
+                OR target.lease_expires_at IS NULL
+                OR target.lease_expires_at <= source.now_ts
+            ) THEN UPDATE SET
+                owner_run_id = source.owner_run_id,
+                owner_revision = COALESCE(target.owner_revision, 0) + 1,
+                lease_expires_at = source.lease_expires_at
+            WHEN NOT MATCHED THEN INSERT (
+                model_key,
+                bootstrap_status,
+                consecutive_failures,
+                owner_run_id,
+                owner_revision,
+                lease_expires_at
+            ) VALUES (
+                source.model_key,
+                'pending',
+                0,
+                source.owner_run_id,
+                CAST(1 AS BIGINT),
+                source.lease_expires_at
+            )
+        """
+        merge_params = (model_key, run_id, expires_iso, now_iso)
+        for attempt in range(1, _LEASE_ACQUIRE_MAX_ATTEMPTS + 1):
+            try:
+                self._warehouse.execute_params(merge_sql, merge_params)
+                break
+            except Exception as error:
+                if not _is_concurrent_write_error(error):
+                    raise
+                if attempt >= _LEASE_ACQUIRE_MAX_ATTEMPTS:
+                    logger.info(
+                        "Refresh lease acquisition exhausted %s retries due to concurrent write "
+                        "contention for %s (run_id=%s): %s",
+                        _LEASE_ACQUIRE_MAX_ATTEMPTS,
+                        model_key,
+                        run_id,
+                        error,
+                    )
+                    return None
+                logger.info(
+                    "Retrying refresh lease acquisition for %s (run_id=%s, attempt %s/%s) "
+                    "after concurrent write conflict: %s",
+                    model_key,
+                    run_id,
+                    attempt,
+                    _LEASE_ACQUIRE_MAX_ATTEMPTS,
+                    error,
+                )
+                time.sleep(_LEASE_ACQUIRE_RETRY_BASE_SECONDS * attempt)
+
+        frame = self._read_refresh_lease_rows(model_key)
+        if frame.empty or not {"owner_run_id", "owner_revision"}.issubset(frame.columns):
+            return None
+        active_owners: list[tuple[str, int]] = []
+        for _, row in frame.iterrows():
+            persisted_owner = _as_text(row.get("owner_run_id")).strip()
+            persisted_revision = _as_optional_int(row.get("owner_revision"))
+            if persisted_owner and persisted_revision is not None and persisted_revision > 0:
+                active_owners.append((persisted_owner, persisted_revision))
+        if not active_owners:
+            return None
+        distinct_owners = {owner for owner, _ in active_owners}
+        if distinct_owners != {run_id}:
+            if run_id in distinct_owners:
+                try:
+                    self.release_refresh_lease(model_key=model_key, run_id=run_id)
+                except Exception as release_error:
+                    logger.warning(
+                        "Failed to release conflicted duplicate lease row for %s (run_id=%s): %s",
+                        model_key,
+                        run_id,
+                        release_error,
+                    )
+            return None
+        return max(revision for _, revision in active_owners)
+
+    def verify_refresh_lease(
+        self,
+        *,
+        model_key: str,
+        run_id: str,
+        owner_revision: int,
+        now: str | None = None,
+    ) -> bool:
+        now_ts = _parse_utc_timestamp(now) or pd.Timestamp.now(tz=UTC)
+        now_iso = now_ts.isoformat(timespec="microseconds")
+        frame = self._warehouse.query_params(
+            f"""
+            SELECT
+                owner_run_id,
+                owner_revision,
+                CASE
+                    WHEN lease_expires_at IS NOT NULL
+                     AND lease_expires_at > CAST(%s AS TIMESTAMP)
+                    THEN 1
+                    ELSE 0
+                END AS lease_active
+            FROM {self._table_names.monitor_runtime_state}
+            WHERE model_key = %s
+            """,
+            (now_iso, model_key),
+        )
+        if frame.empty or not {"owner_run_id", "owner_revision"}.issubset(frame.columns):
+            return False
+        expected_revision = int(owner_revision)
+        has_sql_active = "lease_active" in frame.columns
+        matching_revisions: list[int] = []
+        for _, row in frame.iterrows():
+            persisted_owner = _as_text(row.get("owner_run_id")).strip()
+            if not persisted_owner:
+                continue
+            if persisted_owner != run_id:
+                return False
+            persisted_revision = _as_optional_int(row.get("owner_revision"))
+            if persisted_revision is None or persisted_revision <= 0:
+                return False
+            if has_sql_active:
+                active_flag = _as_optional_int(row.get("lease_active"))
+                if active_flag != 1:
+                    return False
+            else:
+                expires_ts = _parse_utc_timestamp(row.get("lease_expires_at"))
+                if expires_ts is None or expires_ts <= now_ts:
+                    return False
+            matching_revisions.append(persisted_revision)
+        if not matching_revisions:
+            return False
+        return max(matching_revisions) == expected_revision
+
+    def release_refresh_lease(
+        self,
+        *,
+        model_key: str,
+        run_id: str,
+        owner_revision: int | None = None,
+    ) -> None:
+        filters = ["model_key = %s", "owner_run_id = %s"]
+        params: list[object] = [model_key, run_id]
+        if owner_revision is not None:
+            filters.append("owner_revision <= %s")
+            params.append(int(owner_revision))
+        self._warehouse.execute_params(
+            f"""
+            UPDATE {self._table_names.monitor_runtime_state}
+            SET
+                owner_run_id = '',
+                owner_revision = COALESCE(owner_revision, 0) + 1,
+                lease_expires_at = CAST(NULL AS TIMESTAMP)
+            WHERE {" AND ".join(filters)}
+            """,
+            tuple(params),
         )
 
     def ensure_monitor_runtime_state(self, config: MonitorConfig) -> MonitorRuntimeState:
@@ -2615,8 +2909,9 @@ class ControlPlaneRepository:
         range_end: str | None = None,
         rows_scanned: int = 0,
         label_rows_scanned: int = 0,
+        run_id: str | None = None,
     ) -> str:
-        run_id = str(uuid4())
+        resolved_run_id = str(run_id or "").strip() or str(uuid4())
         started_at = pd.Timestamp.now(tz=UTC).isoformat()
         self._warehouse.execute_params(
             f"""
@@ -2641,7 +2936,7 @@ class ControlPlaneRepository:
             )
             """,
             (
-                run_id,
+                resolved_run_id,
                 model_key,
                 requested_mode,
                 run_kind,
@@ -2664,7 +2959,7 @@ class ControlPlaneRepository:
                 "",
             ),
         )
-        return run_id
+        return resolved_run_id
 
     def complete_refresh_run(
         self,
@@ -2684,9 +2979,13 @@ class ControlPlaneRepository:
         derivation_ms: int | None = None,
         persistence_ms: int | None = None,
         total_duration_ms: int | None = None,
-    ) -> None:
+    ) -> bool:
         completed_at = pd.Timestamp.now(tz=UTC).isoformat()
-        published_at = completed_at if publish and status == "completed" else None
+        expected_status = str(status or "").strip().lower()
+        expected_generation_id = str(generation_id or "").strip()
+        if publish and expected_status == "completed" and not expected_generation_id:
+            return False
+        published_at = completed_at if publish and expected_status == "completed" else None
         self._warehouse.execute_params(
             f"""
             UPDATE {self._table_names.refresh_runs}
@@ -2723,12 +3022,47 @@ class ControlPlaneRepository:
                 _as_optional_non_negative_int(persistence_ms),
                 _as_optional_non_negative_int(total_duration_ms),
                 error_message,
-                generation_id or "",
+                expected_generation_id,
                 published_at,
                 run_id,
             ),
         )
-        if publish and status == "completed":
+        verification = self._warehouse.query_params(
+            f"""
+            SELECT run_id, status, generation_id, published_at, error_message
+            FROM {self._table_names.refresh_runs}
+            WHERE run_id = %s
+            LIMIT 1
+            """,
+            (run_id,),
+        )
+        if not verification.empty and "run_id" in verification.columns:
+            matching = verification[verification["run_id"].astype(str) == str(run_id)]
+            verification = matching if not matching.empty else verification.iloc[0:0]
+        confirmed = False
+        if not verification.empty and "status" in verification.columns:
+            row = verification.iloc[0]
+            persisted_status = _as_text(row.get("status")).strip().lower()
+            persisted_generation_id = _as_text(row.get("generation_id")).strip()
+            persisted_published_at = row.get("published_at")
+            persisted_error_message = _as_text(row.get("error_message"))
+            if publish and expected_status == "completed":
+                confirmed = (
+                    bool(expected_generation_id)
+                    and persisted_status == "completed"
+                    and persisted_generation_id == expected_generation_id
+                    and _is_non_empty_timestamp(persisted_published_at)
+                )
+            elif expected_status == "failed":
+                confirmed = persisted_status == "failed" and (
+                    not error_message or persisted_error_message == error_message
+                )
+            elif expected_status == "skipped":
+                confirmed = persisted_status == "skipped"
+            else:
+                confirmed = persisted_status == expected_status
+
+        if confirmed and publish and expected_status == "completed":
             try:
                 self._sync_read_model()
             except Exception as error:
@@ -2737,6 +3071,7 @@ class ControlPlaneRepository:
                     run_id,
                     error,
                 )
+        return confirmed
 
     def update_refresh_run_metadata(
         self,
