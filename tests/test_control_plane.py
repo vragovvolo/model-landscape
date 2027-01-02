@@ -5765,3 +5765,214 @@ def test_complete_refresh_run_rejects_empty_generation_id_on_publish() -> None:
         (run_id,),
     ).fetchone()
     assert persisted == ("running", "", None)
+
+
+def test_comparison_windows_ddl_and_migrations_include_source_observed_at() -> None:
+    from model_landscape.services.schema import comparison_window_migration_columns, ddl
+
+    migrations = comparison_window_migration_columns()
+    windows_ddl = ddl(TableNames("model_observability", "control_plane"))["comparison_windows"]
+    assert migrations["source_observed_at"] == "TIMESTAMP"
+    assert "source_observed_at TIMESTAMP" in windows_ddl
+
+    warehouse = FakeWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    repository.ensure_control_plane()
+
+    assert any(
+        "ALTER TABLE model_observability.control_plane.comparison_windows" in sql
+        and "ADD COLUMNS (source_observed_at TIMESTAMP)" in sql
+        for sql in warehouse.executed
+    )
+
+
+def test_window_observations_persist_and_read_source_observed_at_with_created_at_fallback() -> None:
+    warehouse = FakeWarehouse()
+    warehouse.comparison_window_rows = [
+        {
+            "baseline_start": "2026-01-01",
+            "baseline_end": "2026-01-02",
+            "window_start": "2026-01-03",
+            "window_end": "2026-01-04",
+            "source_observed_at": "2026-01-06T00:05:00+00:00",
+            "created_at": "2026-01-06T00:09:00+00:00",
+        },
+        {
+            "baseline_start": "2026-01-02",
+            "baseline_end": "2026-01-03",
+            "window_start": "2026-01-04",
+            "window_end": "2026-01-05",
+            "source_observed_at": None,
+            "created_at": "2026-01-07T00:10:00+00:00",
+        },
+        {
+            "baseline_start": "2026-01-03",
+            "baseline_end": "2026-01-04",
+            "window_start": "2026-01-05",
+            "window_end": "2026-01-06",
+            "source_observed_at": None,
+            "created_at": None,
+        },
+    ]
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+
+    repository._insert_window_rows(
+        [
+            {
+                "window_id": "w-1",
+                "model_key": "payments_risk_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-03",
+                "window_end": "2026-01-04",
+                "baseline_start": "2026-01-01",
+                "baseline_end": "2026-01-02",
+                "baseline_kind": "rolling",
+                "created_at": "2026-01-06T00:09:00+00:00",
+                "source_observed_at": "2026-01-06T00:05:00+00:00",
+            },
+            {
+                "window_id": "w-2",
+                "model_key": "payments_risk_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-04",
+                "window_end": "2026-01-05",
+                "baseline_start": "2026-01-02",
+                "baseline_end": "2026-01-03",
+                "baseline_kind": "rolling",
+                "created_at": "2026-01-07T00:10:00+00:00",
+            },
+        ],
+        source_run_id="run-obs",
+    )
+
+    insert_sql, insert_rows = warehouse.batch_calls[-1]
+    assert "source_observed_at" in insert_sql
+    assert insert_rows[0][9] == "2026-01-06T00:05:00+00:00"
+    assert insert_rows[0][10] == "run-obs"
+    assert insert_rows[1][9] is None
+
+    observations = repository.get_existing_window_observations("payments_risk_v1")
+    assert observations == {
+        ("2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"): "2026-01-06T00:05:00+00:00",
+        ("2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05"): "2026-01-07T00:10:00+00:00",
+        ("2026-01-03", "2026-01-04", "2026-01-05", "2026-01-06"): None,
+    }
+    obs_sql, obs_params = warehouse.query_param_calls[-1]
+    _assert_valid_sql_params(obs_sql, obs_params)
+    assert "CAST(source_observed_at AS STRING) AS source_observed_at" in obs_sql
+    assert "CAST(created_at AS STRING) AS created_at" in obs_sql
+
+
+def test_append_refresh_result_respects_explicit_incident_replacement_scope() -> None:
+    # Pure interior gap heal: incident_history_replace_window_ids=() and
+    # replace_current_incidents=False must leave both incident tables untouched.
+    gap_warehouse = FakeWarehouse()
+    gap_repo = ControlPlaneRepository(
+        warehouse=gap_warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    gap_repo.append_refresh_result(
+        "payments_risk_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            incident_history_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-2026-01-09",
+                    "model_key": "payments_risk_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-08",
+                    "window_end": "2026-01-09",
+                    "baseline_start": "2026-01-06",
+                    "baseline_end": "2026-01-07",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-15T12:00:00+00:00",
+                    "source_observed_at": "2026-01-15T12:00:00+00:00",
+                }
+            ],
+            replace_current_incidents=False,
+            incident_history_replace_window_ids=(),
+        ),
+        source_run_id="run-gap-only",
+    )
+
+    assert not any(
+        "DELETE FROM model_observability.control_plane.incident_history" in sql
+        for sql, _ in gap_warehouse.executed_params
+    )
+    assert not any(
+        "DELETE FROM model_observability.control_plane.incidents" in sql
+        for sql, _ in gap_warehouse.executed_params
+    )
+    assert any(
+        "DELETE FROM model_observability.control_plane.comparison_windows" in sql
+        and params[-1] == "w-2026-01-09"
+        for sql, params in gap_warehouse.executed_params
+    )
+
+    # Mixed gap + provisional rescore: only provisional window history is replaced, and
+    # current incidents are replaced (supporting false-alarm clearing).
+    mixed_warehouse = FakeWarehouse()
+    mixed_repo = ControlPlaneRepository(
+        warehouse=mixed_warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    mixed_repo.append_refresh_result(
+        "payments_risk_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            incident_history_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-2026-01-06",
+                    "model_key": "payments_risk_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-05",
+                    "window_end": "2026-01-06",
+                    "baseline_start": "2026-01-03",
+                    "baseline_end": "2026-01-04",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-11T12:00:00+00:00",
+                    "source_observed_at": "2026-01-11T12:00:00+00:00",
+                },
+                {
+                    "window_id": "w-2026-01-10",
+                    "model_key": "payments_risk_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-09",
+                    "window_end": "2026-01-10",
+                    "baseline_start": "2026-01-07",
+                    "baseline_end": "2026-01-08",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-11T12:00:00+00:00",
+                    "source_observed_at": "2026-01-11T12:00:00+00:00",
+                },
+            ],
+            replace_current_incidents=True,
+            incident_history_replace_window_ids=("w-2026-01-10",),
+        ),
+        source_run_id="run-mixed",
+    )
+
+    history_deleted_ids = [
+        params[-1]
+        for sql, params in mixed_warehouse.executed_params
+        if "DELETE FROM model_observability.control_plane.incident_history" in sql
+    ]
+    assert history_deleted_ids == ["w-2026-01-10"]
+    assert any(
+        "DELETE FROM model_observability.control_plane.incidents" in sql
+        for sql, _ in mixed_warehouse.executed_params
+    )

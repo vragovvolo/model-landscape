@@ -304,3 +304,5 @@ class RefreshResult:
     daily_performance_profile_rows: list[dict[str, Any]] = field(default_factory=list)
     daily_label_metric_rows: list[dict[str, Any]] = field(default_factory=list)
     performance_bin_specs: dict[str, tuple[float, ...]] = field(default_factory=dict)
+    replace_current_incidents: bool | None = None
+    incident_history_replace_window_ids: tuple[str, ...] | None = None

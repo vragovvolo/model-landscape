@@ -1928,3 +1928,326 @@ def test_spark_complete_refresh_run_syncs_read_model_only_on_publish() -> None:
         publish=True,
     )
     assert repository.synced is True
+
+
+def test_spark_append_refresh_result_respects_explicit_incident_replacement_scope(
+    monkeypatch,
+) -> None:
+    import model_landscape.services.spark_refresh as spark_refresh_module
+
+    monkeypatch.setattr(spark_refresh_module, "F", _StubFunctions)
+    table_names = TableNames("main", "control_plane")
+
+    def _stub_repo():
+        deleted: list[tuple[str, str]] = []
+        repo = SparkRefreshRepository.__new__(SparkRefreshRepository)
+        repo._spark = _StubSparkSession()
+        repo._table_names = table_names
+        repo.get_latest_published_generation_id = lambda model_key: "gen-prev"
+        repo._copy_generation_state = lambda *args, **kwargs: None
+        repo._delete_where = lambda table_name, predicate: deleted.append((table_name, predicate))
+        repo._append_df_to_table = lambda table_name, frame: None
+        repo._rewrite_quality_summary = lambda model_key, source_run_id=None: None
+        repo._sync_read_model = lambda: None
+        repo._typed_df_from_rows = lambda rows, **kwargs: _StubSparkFrame(rows)
+        return repo, deleted
+
+    # Pure interior gap heal must delete neither incident_history nor incidents.
+    gap_repo, gap_deleted = _stub_repo()
+    gap_repo.append_refresh_result(
+        "fraud_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            incident_history_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-2026-01-09",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-08",
+                    "window_end": "2026-01-09",
+                    "baseline_start": "2026-01-06",
+                    "baseline_end": "2026-01-07",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-15T12:00:00+00:00",
+                    "source_observed_at": "2026-01-15T12:00:00+00:00",
+                }
+            ],
+            replace_current_incidents=False,
+            incident_history_replace_window_ids=(),
+        ),
+        source_run_id="gen-gap",
+    )
+
+    assert not any(table == table_names.incident_history for table, _ in gap_deleted)
+    assert not any(table == table_names.incidents for table, _ in gap_deleted)
+    assert any(
+        table == table_names.comparison_windows and "'w-2026-01-09'" in pred
+        for table, pred in gap_deleted
+    )
+
+    # Mixed gap + provisional rescore deletes incident_history only for the provisional window
+    # and replaces current incidents.
+    mixed_repo, mixed_deleted = _stub_repo()
+    mixed_repo.append_refresh_result(
+        "fraud_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            incident_history_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-2026-01-06",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-05",
+                    "window_end": "2026-01-06",
+                    "baseline_start": "2026-01-03",
+                    "baseline_end": "2026-01-04",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-11T12:00:00+00:00",
+                    "source_observed_at": "2026-01-11T12:00:00+00:00",
+                },
+                {
+                    "window_id": "w-2026-01-10",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-09",
+                    "window_end": "2026-01-10",
+                    "baseline_start": "2026-01-07",
+                    "baseline_end": "2026-01-08",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-11T12:00:00+00:00",
+                    "source_observed_at": "2026-01-11T12:00:00+00:00",
+                },
+            ],
+            replace_current_incidents=True,
+            incident_history_replace_window_ids=("w-2026-01-10",),
+        ),
+        source_run_id="gen-mixed",
+    )
+
+    history_preds = [pred for table, pred in mixed_deleted if table == table_names.incident_history]
+    assert len(history_preds) == 1
+    assert "'w-2026-01-10'" in history_preds[0]
+    assert "'w-2026-01-06'" not in history_preds[0]
+    assert any(table == table_names.incidents for table, _ in mixed_deleted)
+
+
+def test_spark_numeric_histogram_schema_version_patterns_without_jvm() -> None:
+    import re
+
+    import model_landscape.services.spark_refresh as spark_refresh_module
+
+    window_fields = {field.name: field for field in spark_refresh_module.WINDOW_WRITE_SCHEMA.fields}
+    assert "source_observed_at" in window_fields
+    assert window_fields["source_observed_at"].nullable is True
+
+    key_re = re.compile(spark_refresh_module._SCHEMA_VERSION_KEY_PATTERN)
+    int_re = re.compile(spark_refresh_module._SCHEMA_VERSION_INT_PATTERN)
+
+    unversioned = '{"edges": [0.0, 1.0], "counts": [10.0]}'
+    assert key_re.search(unversioned) is None
+
+    for valid_json in (
+        '{"schema_version": 1, "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"edges": [0.0, 1.0], "counts": [10.0], "schema_version": 1}',
+        '{"schema_version":1}',
+    ):
+        assert key_re.search(valid_json) is not None
+        assert int_re.search(valid_json) is not None
+
+    for invalid_json in (
+        '{"schema_version": 99, "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": 10, "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": "99", "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": "1", "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": null, "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": true, "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": false, "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": 1.0, "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": 1.5, "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": [1], "edges": [0.0, 1.0], "counts": [10.0]}',
+        '{"schema_version": {}, "edges": [0.0, 1.0], "counts": [10.0]}',
+    ):
+        assert key_re.search(invalid_json) is not None
+        assert int_re.search(invalid_json) is None
+
+
+def test_spark_window_observations_prefer_source_observed_at_and_fall_back_to_created_at() -> None:
+    spark = _spark()
+    table_names = TableNames(catalog="main", schema="default")
+    refresh_runs_df = spark.createDataFrame(
+        [
+            {
+                "model_key": "fraud_v1",
+                "generation_id": "gen-1",
+                "published_at": "2026-01-12T00:05:00+00:00",
+                "completed_at": "2026-01-12T00:05:00+00:00",
+                "started_at": "2026-01-12T00:00:00+00:00",
+            }
+        ]
+    )
+    seed_repo = RecordingSparkAppendRepository(spark=spark, table_names=table_names)
+    windows_df = seed_repo._window_df_from_rows(
+        [
+            {
+                "window_id": "w-1",
+                "model_key": "fraud_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-09",
+                "window_end": "2026-01-10",
+                "baseline_start": "2026-01-07",
+                "baseline_end": "2026-01-08",
+                "baseline_kind": "rolling",
+                "created_at": "2026-01-12T00:09:00+00:00",
+                "source_observed_at": "2026-01-12T00:01:00+00:00",
+            },
+            {
+                "window_id": "w-2",
+                "model_key": "fraud_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-08",
+                "window_end": "2026-01-09",
+                "baseline_start": "2026-01-06",
+                "baseline_end": "2026-01-07",
+                "baseline_kind": "rolling",
+                "created_at": "2026-01-11T00:05:00+00:00",
+            },
+        ],
+        source_run_id="gen-1",
+    )
+    repository = RecordingSparkPersistenceRepository(
+        spark=spark,
+        table_names=table_names,
+        table_frames={
+            table_names.refresh_runs: refresh_runs_df,
+            table_names.comparison_windows: windows_df,
+        },
+    )
+
+    observations = repository.get_existing_window_observations("fraud_v1")
+    key_1 = ("2026-01-07", "2026-01-08", "2026-01-09", "2026-01-10")
+    key_2 = ("2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09")
+    assert observations == {
+        key_1: "2026-01-12T00:01:00+00:00",
+        key_2: "2026-01-11T00:05:00+00:00",
+    }
+
+    # Pre-migration table without a source_observed_at column falls back cleanly to created_at.
+    legacy_repo = RecordingSparkPersistenceRepository(
+        spark=spark,
+        table_names=table_names,
+        table_frames={
+            table_names.refresh_runs: refresh_runs_df,
+            table_names.comparison_windows: windows_df.drop("source_observed_at"),
+        },
+    )
+    assert legacy_repo.get_existing_window_observations("fraud_v1") == {
+        key_1: "2026-01-12T00:09:00+00:00",
+        key_2: "2026-01-11T00:05:00+00:00",
+    }
+
+
+def test_spark_numeric_drift_strict_schema_version_validation_and_warning_diagnostic(
+    caplog,
+) -> None:
+    spark = _spark()
+    repository = PersistedSparkRefreshRepository(
+        spark=spark,
+        persisted_quality_rows=[],
+        persisted_feature_rows=[],
+        persisted_performance_rows=[],
+    )
+    bad_cases = {
+        "bad_int": '{"schema_version": 99, "edges": [0.0, 1.0, 2.0], "counts": [0.0, 100.0]}',
+        "bad_str_99": '{"schema_version": "99", "edges": [0.0, 1.0, 2.0], "counts": [0.0, 100.0]}',
+        "bad_str_1": '{"schema_version": "1", "edges": [0.0, 1.0, 2.0], "counts": [0.0, 100.0]}',
+        "bad_null": '{"schema_version": null, "edges": [0.0, 1.0, 2.0], "counts": [0.0, 100.0]}',
+        "bad_bool": '{"schema_version": true, "edges": [0.0, 1.0, 2.0], "counts": [0.0, 100.0]}',
+        "bad_float": '{"schema_version": 1.5, "edges": [0.0, 1.0, 2.0], "counts": [0.0, 100.0]}',
+    }
+    feature_names = ("valid_v1", "valid_legacy", "empty_day", *bad_cases.keys())
+    config = MonitorConfig(
+        model_key="hist_strict_v1",
+        display_name="Histogram Strict Validation",
+        source_table="unused_source",
+        contract=InferenceContract(
+            timestamp_col="event_ts",
+            prediction_col="prediction",
+            feature_columns=feature_names,
+        ),
+        problem_type="classification",
+    )
+
+    def _feature_row(profile_date: str, feature_name: str, dist_json: str) -> dict[str, object]:
+        return {
+            "model_key": "hist_strict_v1",
+            "profile_date": profile_date,
+            "feature_name": feature_name,
+            "feature_kind": "numeric",
+            "row_count": 100,
+            "non_null_count": 100,
+            "null_pct": 0.0,
+            "mean": 1.0,
+            "std": 0.25,
+            "min_value": 0.0,
+            "max_value": 2.0,
+            "distribution_json": dist_json,
+            "computed_at": "2026-01-03T00:00:00+00:00",
+        }
+
+    valid_base = '{"schema_version": 1, "edges": [0.0, 1.0, 2.0], "counts": [100.0, 0.0]}'
+    valid_cur = '{"schema_version": 1, "edges": [0.0, 1.0, 2.0], "counts": [0.0, 100.0]}'
+    legacy_base = '{"edges": [0.0, 1.0, 2.0], "counts": [100.0, 0.0]}'
+    legacy_cur = '{"edges": [0.0, 1.0, 2.0], "counts": [0.0, 100.0]}'
+
+    rows: list[dict[str, object]] = [
+        _feature_row("2026-01-01", "valid_v1", valid_base),
+        _feature_row("2026-01-02", "valid_v1", valid_cur),
+        _feature_row("2026-01-01", "valid_legacy", legacy_base),
+        _feature_row("2026-01-02", "valid_legacy", legacy_cur),
+        _feature_row("2026-01-01", "empty_day", "{}"),
+        _feature_row("2026-01-02", "empty_day", "{}"),
+    ]
+    for feature_name, bad_json in bad_cases.items():
+        rows.append(_feature_row("2026-01-01", feature_name, valid_base))
+        rows.append(_feature_row("2026-01-02", feature_name, bad_json))
+
+    metadata_df = repository._metadata_df(
+        [
+            {
+                "window_id": "hist_strict_v1|rolling|2026-01-01|2026-01-01|2026-01-02|2026-01-02",
+                "model_key": "hist_strict_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-02",
+                "window_end": "2026-01-02",
+                "baseline_start": "2026-01-01",
+                "baseline_end": "2026-01-01",
+                "baseline_kind": "rolling",
+            }
+        ],
+        default_model_key="hist_strict_v1",
+    )
+    feature_df = repository._daily_feature_profile_df_from_rows(
+        rows, default_model_key="hist_strict_v1"
+    )
+
+    with caplog.at_level("WARNING", logger="model_landscape.services.spark_refresh"):
+        drift_rows = repository._derive_numeric_drift_rows_from_df(
+            config=config,
+            metadata_df=metadata_df,
+            feature_df=feature_df,
+            computed_at="2026-01-03T00:00:00+00:00",
+        )
+
+    assert {row["feature_name"] for row in drift_rows} == {"valid_v1", "valid_legacy"}
+    assert any(
+        "Rejected 6 numeric feature profile row(s)" in message and "hist_strict_v1" in message
+        for message in caplog.messages
+    )
