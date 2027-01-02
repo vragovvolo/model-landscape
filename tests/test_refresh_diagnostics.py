@@ -355,3 +355,164 @@ def test_build_refresh_diagnostics_handles_pandas_na_zero_timings_and_mixed_hist
     mixed_fail_diag = build_refresh_diagnostics(mixed_fail_runs)
     assert mixed_fail_diag["state"] == "incomplete_telemetry"
     assert mixed_fail_diag["summary"]["dominant_bottleneck_category"] == "incomplete_telemetry"
+
+
+def test_build_refresh_diagnostics_marks_partial_stage_telemetry_as_incomplete() -> None:
+    runs = [
+        {
+            "run_id": f"partial-{index}",
+            "status": "completed",
+            "scope": "drift_quality",
+            "started_at": "2026-11-01T00:00:00Z",
+            "completed_at": "2026-11-01T00:01:00Z",
+            "source_metadata_ms": 100,
+            "total_duration_ms": None,
+        }
+        for index in range(3)
+    ]
+
+    diagnostics = build_refresh_diagnostics(runs)
+
+    assert diagnostics["state"] == "incomplete_telemetry"
+    assert diagnostics["summary"]["median_duration_ms"] == 60_000
+    assert diagnostics["summary"]["dominant_bottleneck_category"] == "incomplete_telemetry"
+    assert diagnostics["summary"]["dominant_bottleneck"] == "Incomplete Telemetry"
+    assert all(run["total_duration_ms"] == 60_000 for run in diagnostics["recent_runs"])
+    assert all(
+        run["bottleneck_category"] == "incomplete_telemetry" for run in diagnostics["recent_runs"]
+    )
+    assert all(run["dominant_stage"] == "Unavailable" for run in diagnostics["recent_runs"])
+
+    negative_runs = [
+        {
+            "run_id": f"neg-{index}",
+            "status": "completed",
+            "scope": "drift_quality",
+            "started_at": "2026-11-01T00:00:00Z",
+            "completed_at": "2026-11-01T00:01:00Z",
+            "source_metadata_ms": 100,
+            "daily_profiles_ms": -10,
+            "derivation_ms": 0,
+            "persistence_ms": 0,
+        }
+        for index in range(3)
+    ]
+    negative_diag = build_refresh_diagnostics(negative_runs)
+    assert negative_diag["state"] == "incomplete_telemetry"
+    assert negative_diag["summary"]["median_duration_ms"] == 60_000
+    assert negative_diag["summary"]["dominant_bottleneck_category"] == "incomplete_telemetry"
+
+
+def test_build_refresh_diagnostics_accepts_complete_stages_with_measured_zeros() -> None:
+    runs = [
+        {
+            "run_id": f"zero-stage-{index}",
+            "status": "completed",
+            "scope": "drift_quality",
+            "started_at": f"2026-11-0{index + 1}T00:00:00Z",
+            "completed_at": f"2026-11-0{index + 1}T00:00:01Z",
+            "source_metadata_ms": 100,
+            "daily_profiles_ms": 0,
+            "derivation_ms": 0,
+            "persistence_ms": 0,
+        }
+        for index in range(3)
+    ]
+
+    diagnostics = build_refresh_diagnostics(runs)
+
+    assert diagnostics["state"] == "ready"
+    assert diagnostics["summary"]["median_duration_ms"] == 100
+    assert diagnostics["summary"]["dominant_bottleneck_category"] == "source_scan_bound"
+    assert diagnostics["summary"]["dominant_bottleneck"] == "Source Scan Bound"
+    assert all(run["total_duration_ms"] == 100 for run in diagnostics["recent_runs"])
+    assert all(
+        run["bottleneck_category"] == "source_scan_bound" for run in diagnostics["recent_runs"]
+    )
+    assert all(run["source_metadata_pct"] == 100.0 for run in diagnostics["recent_runs"])
+
+
+def test_build_refresh_diagnostics_prefers_explicit_total_over_partial_stages() -> None:
+    runs = [
+        {
+            "run_id": f"explicit-total-{index}",
+            "status": "completed",
+            "scope": "drift_quality",
+            "started_at": "2026-11-01T00:00:00Z",
+            "completed_at": "2026-11-01T00:01:00Z",
+            "source_metadata_ms": 100,
+            "total_duration_ms": 45_000,
+        }
+        for index in range(3)
+    ]
+
+    diagnostics = build_refresh_diagnostics(runs)
+
+    assert diagnostics["state"] == "incomplete_telemetry"
+    assert diagnostics["summary"]["median_duration_ms"] == 45_000
+    assert diagnostics["summary"]["dominant_bottleneck_category"] == "incomplete_telemetry"
+    assert all(run["total_duration_ms"] == 45_000 for run in diagnostics["recent_runs"])
+
+
+def test_build_refresh_diagnostics_preserves_partial_failed_and_skipped_runs() -> None:
+    failed_runs = [
+        {
+            "run_id": "fail-no-completed",
+            "status": "failed",
+            "scope": "drift_quality",
+            "started_at": "2026-11-01T00:00:00Z",
+            "source_metadata_ms": 100,
+        },
+        {
+            "run_id": "fail-with-completed",
+            "status": "failed",
+            "scope": "drift_quality",
+            "started_at": "2026-11-01T00:00:00Z",
+            "completed_at": "2026-11-01T00:00:10Z",
+            "source_metadata_ms": 100,
+        },
+        {
+            "run_id": "fail-untimed",
+            "status": "failed",
+            "scope": "drift_quality",
+            "started_at": "2026-11-01T00:00:00Z",
+        },
+    ]
+
+    failed_diag = build_refresh_diagnostics(failed_runs)
+
+    assert failed_diag["state"] == "failure_heavy"
+    assert failed_diag["summary"]["dominant_bottleneck_category"] == "insufficient_data"
+    assert failed_diag["summary"]["median_duration_ms"] == 0
+    assert [run["total_duration_ms"] for run in failed_diag["recent_runs"]] == [100, 10_000, 0]
+    assert all(
+        run["bottleneck_category"] == "insufficient_data" for run in failed_diag["recent_runs"]
+    )
+
+    skipped_runs = [
+        {
+            "run_id": "skip-no-completed",
+            "status": "skipped",
+            "scope": "drift_quality",
+            "started_at": "2026-11-01T00:00:00Z",
+            "source_metadata_ms": 100,
+        },
+        {
+            "run_id": "skip-with-completed",
+            "status": "skipped",
+            "scope": "drift_quality",
+            "started_at": "2026-11-01T00:00:00Z",
+            "completed_at": "2026-11-01T00:00:10Z",
+            "source_metadata_ms": 100,
+        },
+    ]
+
+    skipped_diag = build_refresh_diagnostics(skipped_runs)
+
+    assert skipped_diag["state"] == "insufficient_data"
+    assert skipped_diag["summary"]["dominant_bottleneck_category"] == "insufficient_data"
+    assert skipped_diag["summary"]["median_duration_ms"] == 0
+    assert [run["total_duration_ms"] for run in skipped_diag["recent_runs"]] == [100, 10_000]
+    assert all(
+        run["bottleneck_category"] == "insufficient_data" for run in skipped_diag["recent_runs"]
+    )

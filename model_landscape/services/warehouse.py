@@ -75,10 +75,18 @@ def _find_sql_placeholders(sql: str) -> list[int]:
             index = newline + 1
             continue
         if ch == "/" and index + 1 < length and sql[index + 1] == "*":
-            end = sql.find("*/", index + 2)
-            if end == -1:
-                break
-            index = end + 2
+            depth = 1
+            index += 2
+            while index < length and depth > 0:
+                if sql[index] == "/" and index + 1 < length and sql[index + 1] == "*":
+                    depth += 1
+                    index += 2
+                    continue
+                if sql[index] == "*" and index + 1 < length and sql[index + 1] == "/":
+                    depth -= 1
+                    index += 2
+                    continue
+                index += 1
             continue
         if ch == "%" and index + 1 < length and sql[index + 1] == "s":
             offsets.append(index)
@@ -386,20 +394,25 @@ class WarehouseConnection:
                     )
                 self._pool_cond.wait(timeout=remaining)
 
-        if evicted is not None:
-            _close_raw_connection(evicted)
-
+        conn: object | None = None
         try:
+            if evicted is not None:
+                _close_raw_connection(evicted)
             conn = self._open_connection(prefer_static_token=prefer_static_token)
+            with self._pool_cond:
+                self._active_connections[id(conn)] = conn
+                auth_mode = self._connection_auth_modes.get(id(conn))
         except BaseException:
             with self._pool_cond:
+                if conn is not None:
+                    self._active_connections.pop(id(conn), None)
+                    self._connection_auth_modes.pop(id(conn), None)
                 self._open_count = max(0, self._open_count - 1)
                 self._pool_cond.notify()
+            if conn is not None:
+                _close_raw_connection(conn)
             raise
 
-        with self._pool_cond:
-            self._active_connections[id(conn)] = conn
-            auth_mode = self._connection_auth_modes.get(id(conn))
         return conn, generation, auth_mode
 
     def _checkin_connection(self, conn: object, generation: int) -> None:
