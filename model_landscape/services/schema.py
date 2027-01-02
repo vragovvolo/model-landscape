@@ -95,6 +95,7 @@ def daily_label_metric_migration_columns() -> dict[str, str]:
 
 def comparison_window_migration_columns() -> dict[str, str]:
     return {
+        "source_observed_at": "TIMESTAMP",
         "source_run_id": "STRING",
     }
 
@@ -545,6 +546,7 @@ def ddl(table_names: TableNames) -> dict[str, str]:
                 baseline_end DATE,
                 baseline_kind STRING,
                 created_at TIMESTAMP,
+                source_observed_at TIMESTAMP,
                 source_run_id STRING
             ) USING DELTA
         """.strip(),

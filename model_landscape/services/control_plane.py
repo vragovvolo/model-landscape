@@ -2654,14 +2654,14 @@ class ControlPlaneRepository:
             return None
         return _as_text(frame.iloc[0].get("watermark")) or None
 
-    def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
+    def get_existing_window_observations(
+        self, model_key: str
+    ) -> dict[tuple[str, str, str, str], str | None]:
         generation_id = self.get_latest_published_generation_id(model_key)
         if not generation_id:
-            return set()
-        comparison_filters = ["model_key = %s"]
-        comparison_params: list[object] = [model_key]
-        comparison_filters.append("source_run_id = %s")
-        comparison_params.append(generation_id)
+            return {}
+        comparison_filters = ["model_key = %s", "source_run_id = %s"]
+        comparison_params: list[object] = [model_key, generation_id]
         try:
             frame = self._warehouse.query_params(
                 f"""
@@ -2669,23 +2669,44 @@ class ControlPlaneRepository:
                     CAST(baseline_start AS STRING) AS baseline_start,
                     CAST(baseline_end AS STRING) AS baseline_end,
                     CAST(window_start AS STRING) AS window_start,
-                    CAST(window_end AS STRING) AS window_end
+                    CAST(window_end AS STRING) AS window_end,
+                    CAST(source_observed_at AS STRING) AS source_observed_at,
+                    CAST(created_at AS STRING) AS created_at
                 FROM {self._table_names.comparison_windows}
                 WHERE {" AND ".join(comparison_filters)}
                 """,
                 tuple(comparison_params),
             )
         except Exception as error:
-            # Fall back to drift_metrics only when comparison_windows is missing;
-            # other failures must not make every window look new.
-            if not _is_not_found_error(error):
+            message = str(error).upper()
+            if "SOURCE_OBSERVED_AT" in message and (
+                "UNRESOLVED_COLUMN" in message
+                or "CANNOT BE RESOLVED" in message
+                or "NO SUCH COLUMN" in message
+            ):
+                frame = self._warehouse.query_params(
+                    f"""
+                    SELECT DISTINCT
+                        CAST(baseline_start AS STRING) AS baseline_start,
+                        CAST(baseline_end AS STRING) AS baseline_end,
+                        CAST(window_start AS STRING) AS window_start,
+                        CAST(window_end AS STRING) AS window_end,
+                        CAST(NULL AS STRING) AS source_observed_at,
+                        CAST(created_at AS STRING) AS created_at
+                    FROM {self._table_names.comparison_windows}
+                    WHERE {" AND ".join(comparison_filters)}
+                    """,
+                    tuple(comparison_params),
+                )
+            elif not _is_not_found_error(error):
+                # Fall back to drift_metrics only when comparison_windows is missing;
+                # other failures must not make every window look new.
                 raise
-            frame = pd.DataFrame()
+            else:
+                frame = pd.DataFrame()
         if frame.empty:
-            drift_filters = ["model_key = %s"]
-            drift_params: list[object] = [model_key]
-            drift_filters.append("source_run_id = %s")
-            drift_params.append(generation_id)
+            drift_filters = ["model_key = %s", "source_run_id = %s"]
+            drift_params: list[object] = [model_key, generation_id]
             frame = self._warehouse.query_params(
                 f"""
                 SELECT DISTINCT
@@ -2699,18 +2720,31 @@ class ControlPlaneRepository:
                 tuple(drift_params),
             )
         if frame.empty:
-            return set()
-        keys: set[tuple[str, str, str, str]] = set()
+            return {}
+        observations: dict[tuple[str, str, str, str], str | None] = {}
         for _, row in frame.iterrows():
-            keys.add(
-                (
-                    _as_text(row.get("baseline_start")),
-                    _as_text(row.get("baseline_end")),
-                    _as_text(row.get("window_start")),
-                    _as_text(row.get("window_end")),
-                )
+            key = (
+                _as_text(row.get("baseline_start")),
+                _as_text(row.get("baseline_end")),
+                _as_text(row.get("window_start")),
+                _as_text(row.get("window_end")),
             )
-        return keys
+            observed_text = (
+                _as_text(row.get("source_observed_at")).strip()
+                or _as_text(row.get("created_at")).strip()
+                or None
+            )
+            if key not in observations:
+                observations[key] = observed_text
+            elif observed_text is not None:
+                previous_ts = _parse_utc_timestamp(observations[key])
+                current_ts = _parse_utc_timestamp(observed_text)
+                if previous_ts is None or (current_ts is not None and current_ts > previous_ts):
+                    observations[key] = observed_text
+        return observations
+
+    def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
+        return set(self.get_existing_window_observations(model_key).keys())
 
     def get_latest_published_generation_id(self, model_key: str) -> str | None:
         frame = self._warehouse.query_params(
@@ -3755,11 +3789,22 @@ class ControlPlaneRepository:
             if _as_text(row.get("window_id"))
         }
         quality_windows = {_as_text(row.get("window_id")) for row in result.quality_history_rows}
-        incident_history_windows = window_ids | {
-            _as_text(row.get("window_id"))
-            for row in result.incident_history_rows
-            if _as_text(row.get("window_id"))
-        }
+        if result.incident_history_replace_window_ids is not None:
+            incident_history_windows = {
+                _as_text(window_id)
+                for window_id in result.incident_history_replace_window_ids
+                if _as_text(window_id)
+            } | {
+                _as_text(row.get("window_id"))
+                for row in result.incident_history_rows
+                if _as_text(row.get("window_id"))
+            }
+        else:
+            incident_history_windows = window_ids | {
+                _as_text(row.get("window_id"))
+                for row in result.incident_history_rows
+                if _as_text(row.get("window_id"))
+            }
         daily_quality_dates = {
             _as_text(row.get("profile_date"))
             for row in result.daily_quality_profile_rows
@@ -3871,19 +3916,23 @@ class ControlPlaneRepository:
                 (model_key, generation_id, profile_date),
             )
 
-        should_replace_incidents = bool(result.incident_rows or result.incident_history_rows)
-        if not should_replace_incidents and result.window_rows:
-            max_result_window_end = max(
-                (_as_text(row.get("window_end")) for row in result.window_rows),
-                default="",
-            )
-            max_persisted_window_end = max(
-                (str(key[3]) for key in self.get_existing_window_keys(model_key)),
-                default="",
-            )
-            should_replace_incidents = not max_persisted_window_end or (
-                bool(max_result_window_end) and max_result_window_end >= max_persisted_window_end
-            )
+        if result.replace_current_incidents is not None:
+            should_replace_incidents = bool(result.replace_current_incidents)
+        else:
+            should_replace_incidents = bool(result.incident_rows or result.incident_history_rows)
+            if not should_replace_incidents and result.window_rows:
+                max_result_window_end = max(
+                    (_as_text(row.get("window_end")) for row in result.window_rows),
+                    default="",
+                )
+                max_persisted_window_end = max(
+                    (str(key[3]) for key in self.get_existing_window_keys(model_key)),
+                    default="",
+                )
+                should_replace_incidents = not max_persisted_window_end or (
+                    bool(max_result_window_end)
+                    and max_result_window_end >= max_persisted_window_end
+                )
         if should_replace_incidents:
             self._warehouse.execute_params(
                 f"DELETE FROM {self._table_names.incidents} WHERE model_key = %s AND source_run_id = %s",
@@ -4001,6 +4050,7 @@ class ControlPlaneRepository:
                 row["baseline_end"],
                 row["baseline_kind"],
                 row["created_at"],
+                row.get("source_observed_at") or None,
                 source_run_id or "",
             )
             for row in rows
@@ -4011,7 +4061,7 @@ class ControlPlaneRepository:
                 window_id, model_key, window_grain,
                 window_start, window_end,
                 baseline_start, baseline_end, baseline_kind,
-                created_at, source_run_id
+                created_at, source_observed_at, source_run_id
             ) VALUES
             """.strip(),
             payload,

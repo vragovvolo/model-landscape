@@ -679,7 +679,11 @@ def _aggregate_categorical_counts(rows: list[dict[str, Any]]) -> tuple[dict[str,
 
 
 def _build_window_rows(
-    config: MonitorConfig, metadata_list: list[dict[str, str]], computed_at: str
+    config: MonitorConfig,
+    metadata_list: list[dict[str, str]],
+    computed_at: str,
+    *,
+    source_observed_at: str | None = None,
 ) -> list[dict[str, Any]]:
     return [
         {
@@ -692,6 +696,7 @@ def _build_window_rows(
             "baseline_end": metadata["baseline_end"],
             "baseline_kind": metadata["baseline_kind"],
             "created_at": computed_at,
+            "source_observed_at": source_observed_at,
         }
         for metadata in metadata_list
     ]
@@ -1571,12 +1576,21 @@ def derive_refresh_result_from_daily_profiles(
     daily_class_feature_profile_rows: list[dict[str, Any]] | None = None,
     daily_label_metric_rows: list[dict[str, Any]] | None = None,
     computed_at: str,
+    source_observed_at: str | None = None,
     prior_open_incidents: dict[tuple[str, str, str], dict[str, Any]] | None = None,
     include_drift_quality: bool = True,
     include_performance: bool = True,
+    incident_window_ids: set[str] | frozenset[str] | None = None,
 ) -> RefreshResult:
     window_rows = (
-        _build_window_rows(config, metadata_list, computed_at) if include_drift_quality else []
+        _build_window_rows(
+            config,
+            metadata_list,
+            computed_at,
+            source_observed_at=source_observed_at,
+        )
+        if include_drift_quality
+        else []
     )
     quality_history_rows = (
         _derive_quality_history_rows(
@@ -1609,23 +1623,51 @@ def derive_refresh_result_from_daily_profiles(
         if include_performance and config.contract.label_col
         else []
     )
-    latest_window_end = max((metadata["window_end"] for metadata in metadata_list), default="")
-    latest_drift_rows = [row for row in drift_rows if str(row["window_end"]) == latest_window_end]
-    incident_rows = (
-        build_incidents(latest_drift_rows, thresholds=config.threshold_overrides)
-        if include_drift_quality
-        else []
-    )
-    incident_history_rows = (
-        build_incident_history(
-            drift_rows,
-            window_rows,
-            prior_open_incidents=prior_open_incidents,
-            thresholds=config.threshold_overrides,
+    if include_drift_quality:
+        if incident_window_ids is None:
+            incident_window_rows = window_rows
+            incident_drift_rows = drift_rows
+        elif not incident_window_ids:
+            incident_window_rows = []
+            incident_drift_rows = []
+        else:
+            incident_window_rows = [
+                row for row in window_rows if str(row.get("window_id") or "") in incident_window_ids
+            ]
+            incident_drift_rows = [
+                row for row in drift_rows if str(row.get("window_id") or "") in incident_window_ids
+            ]
+        latest_incident_window_end = max(
+            (str(row.get("window_end") or "") for row in incident_window_rows),
+            default="",
         )
-        if include_drift_quality
-        else []
-    )
+        latest_drift_rows = (
+            [
+                row
+                for row in incident_drift_rows
+                if str(row.get("window_end") or "") == latest_incident_window_end
+            ]
+            if latest_incident_window_end
+            else []
+        )
+        incident_rows = (
+            build_incidents(latest_drift_rows, thresholds=config.threshold_overrides)
+            if incident_window_rows
+            else []
+        )
+        incident_history_rows = (
+            build_incident_history(
+                incident_drift_rows,
+                incident_window_rows,
+                prior_open_incidents=prior_open_incidents,
+                thresholds=config.threshold_overrides,
+            )
+            if incident_window_rows
+            else []
+        )
+    else:
+        incident_rows = []
+        incident_history_rows = []
     return RefreshResult(
         drift_rows=drift_rows,
         quality_rows=[],

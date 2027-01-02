@@ -4,6 +4,7 @@ import inspect
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
@@ -315,14 +316,60 @@ def _settle_cutoff_date(now: pd.Timestamp, *, settle_hours: int | None = None) -
     return (now_utc - timedelta(hours=hours)).date().isoformat()
 
 
+def _window_settlement_boundary(
+    window_end: str, *, settle_hours: int | None = None
+) -> pd.Timestamp:
+    hours = (
+        settings.refresh_window_settle_hours if settle_hours is None else max(int(settle_hours), 0)
+    )
+    end_day = pd.Timestamp(window_end)
+    if end_day.tzinfo is None:
+        end_day = end_day.tz_localize(UTC)
+    else:
+        end_day = end_day.tz_convert(UTC)
+    end_of_day = end_day.normalize() + timedelta(days=1)
+    return end_of_day + timedelta(hours=hours)
+
+
+def _is_window_settled(
+    window_end: str,
+    *,
+    observed_at: str | None,
+    now: pd.Timestamp,
+    settle_hours: int | None = None,
+) -> bool:
+    now_utc = pd.Timestamp(now)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.tz_localize(UTC)
+    else:
+        now_utc = now_utc.tz_convert(UTC)
+    boundary = _window_settlement_boundary(window_end, settle_hours=settle_hours)
+    if now_utc < boundary:
+        return False
+    observed_ts = _coerce_timestamp(observed_at)
+    if observed_ts is not None:
+        return observed_ts >= boundary
+    return str(window_end) < _settle_cutoff_date(now_utc, settle_hours=settle_hours)
+
+
 def _settled_existing_window_keys(
     existing_window_keys: set[tuple[str, str, str, str]],
     *,
     now: pd.Timestamp,
     settle_hours: int | None = None,
+    existing_window_observations: Mapping[tuple[str, str, str, str], str | None] | None = None,
 ) -> set[tuple[str, str, str, str]]:
-    cutoff_date = _settle_cutoff_date(now, settle_hours=settle_hours)
-    return {key for key in existing_window_keys if str(key[3]) < cutoff_date}
+    observations = existing_window_observations or {}
+    return {
+        key
+        for key in existing_window_keys
+        if _is_window_settled(
+            str(key[3]),
+            observed_at=observations.get(key),
+            now=now,
+            settle_hours=settle_hours,
+        )
+    }
 
 
 def _get_existing_window_keys(
@@ -346,6 +393,29 @@ def _get_existing_window_keys(
         return set()
 
 
+def _get_existing_window_observations(
+    repository: ControlPlaneRepository,
+    model_key: str,
+    *,
+    ignore_errors: bool = False,
+) -> dict[tuple[str, str, str, str], str | None]:
+    if hasattr(repository, "get_existing_window_observations"):
+        if not ignore_errors:
+            return dict(repository.get_existing_window_observations(model_key) or {})
+        try:
+            return dict(repository.get_existing_window_observations(model_key) or {})
+        except Exception as error:
+            logger.warning(
+                "Could not read existing window observations for %s; "
+                "treating all windows as new: %s",
+                model_key,
+                error,
+            )
+            return {}
+    keys = _get_existing_window_keys(repository, model_key, ignore_errors=ignore_errors)
+    return {key: None for key in keys}
+
+
 def _has_persisted_fixed_baseline_profiles(
     repository: ControlPlaneRepository,
     config: MonitorConfig,
@@ -353,6 +423,7 @@ def _has_persisted_fixed_baseline_profiles(
     *,
     now: pd.Timestamp,
     settle_hours: int | None = None,
+    existing_window_observations: Mapping[tuple[str, str, str, str], str | None] | None = None,
 ) -> bool:
     if (
         not config.baseline.is_fixed
@@ -361,7 +432,38 @@ def _has_persisted_fixed_baseline_profiles(
         or not existing_window_keys
     ):
         return False
-    if config.baseline.baseline_end >= _settle_cutoff_date(now, settle_hours=settle_hours):
+    matching_keys = [
+        key
+        for key in existing_window_keys
+        if str(key[0]) == config.baseline.baseline_start
+        and str(key[1]) == config.baseline.baseline_end
+    ]
+    if not matching_keys:
+        return False
+    now_utc = pd.Timestamp(now)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.tz_localize(UTC)
+    else:
+        now_utc = now_utc.tz_convert(UTC)
+    baseline_boundary = _window_settlement_boundary(
+        config.baseline.baseline_end, settle_hours=settle_hours
+    )
+    if now_utc < baseline_boundary:
+        return False
+    if existing_window_observations is not None:
+        observed_timestamps = [
+            ts
+            for key in matching_keys
+            if (ts := _coerce_timestamp(existing_window_observations.get(key))) is not None
+        ]
+        if observed_timestamps:
+            if not any(ts >= baseline_boundary for ts in observed_timestamps):
+                return False
+        elif config.baseline.baseline_end >= _settle_cutoff_date(
+            now_utc, settle_hours=settle_hours
+        ):
+            return False
+    elif config.baseline.baseline_end >= _settle_cutoff_date(now_utc, settle_hours=settle_hours):
         return False
     if hasattr(repository, "_load_persisted_daily_feature_profile_df"):
         try:
@@ -537,6 +639,7 @@ def _drift_range(
     latest_date: pd.Timestamp,
     *,
     existing_window_keys: set[tuple[str, str, str, str]] | None = None,
+    existing_window_observations: Mapping[tuple[str, str, str, str], str | None] | None = None,
     data_min_date: pd.Timestamp | None = None,
     now: pd.Timestamp | None = None,
     settle_hours: int | None = None,
@@ -550,7 +653,10 @@ def _drift_range(
             return None, None
         if existing_window_keys:
             settled_keys = _settled_existing_window_keys(
-                existing_window_keys, now=effective_now, settle_hours=settle_hours
+                existing_window_keys,
+                now=effective_now,
+                settle_hours=settle_hours,
+                existing_window_observations=existing_window_observations,
             )
             due_metadata = generate_window_metadata(
                 min_date=config.baseline.baseline_start,
@@ -575,7 +681,10 @@ def _drift_range(
 
     if existing_window_keys:
         settled_keys = _settled_existing_window_keys(
-            existing_window_keys, now=effective_now, settle_hours=settle_hours
+            existing_window_keys,
+            now=effective_now,
+            settle_hours=settle_hours,
+            existing_window_observations=existing_window_observations,
         )
         if data_min_date is not None:
             effective_min = max(_normalize_date(data_min_date), bootstrap_start)
@@ -1649,7 +1758,7 @@ def _execute_target(
     run_id: str | None = None
     published = False
     try:
-        preloaded_window_keys: set[tuple[str, str, str, str]] | None = None
+        preloaded_window_observations: dict[tuple[str, str, str, str], str | None] | None = None
         stored_state = (
             repository.get_monitor_runtime_state(config.model_key)
             if hasattr(repository, "get_monitor_runtime_state")
@@ -1671,11 +1780,11 @@ def _execute_target(
         if stored_state is not None and not is_uninitialized_lease_row:
             state = stored_state
         else:
-            preloaded_window_keys = _get_existing_window_keys(
+            preloaded_window_observations = _get_existing_window_observations(
                 repository, config.model_key, ignore_errors=True
             )
             state = _inferred_runtime_state(
-                repository, config, existing_window_keys=preloaded_window_keys
+                repository, config, existing_window_keys=set(preloaded_window_observations)
             )
         running_state = _schedule_state_running(state, started_at=started_at)
 
@@ -1778,6 +1887,7 @@ def _execute_target(
 
             latest_date = pd.Timestamp(data_max_date)
             earliest_date = pd.Timestamp(data_min_date) if data_min_date else None
+            existing_window_observations: dict[tuple[str, str, str, str], str | None] | None = None
             existing_window_keys: set[tuple[str, str, str, str]] | None = None
             effective_existing_window_keys: set[tuple[str, str, str, str]] | None = None
 
@@ -1796,14 +1906,16 @@ def _execute_target(
                 if range_start is None or range_end is None:
                     return _skip_no_due_windows()
             elif target.scope == "drift_quality":
-                existing_window_keys = (
-                    preloaded_window_keys
-                    if preloaded_window_keys is not None
-                    else _get_existing_window_keys(repository, config.model_key)
+                existing_window_observations = (
+                    preloaded_window_observations
+                    if preloaded_window_observations is not None
+                    else _get_existing_window_observations(repository, config.model_key)
                 )
+                existing_window_keys = set(existing_window_observations)
                 effective_existing_window_keys = _settled_existing_window_keys(
                     existing_window_keys,
                     now=now,
+                    existing_window_observations=existing_window_observations,
                 )
                 effective_min_date = data_min_date or (
                     config.baseline.baseline_start if config.baseline.is_fixed else None
@@ -1823,12 +1935,14 @@ def _execute_target(
                     config,
                     existing_window_keys,
                     now=now,
+                    existing_window_observations=existing_window_observations,
                 )
                 range_start, range_end = _drift_range(
                     config,
                     state,
                     latest_date,
                     existing_window_keys=existing_window_keys,
+                    existing_window_observations=existing_window_observations,
                     data_min_date=earliest_date,
                     now=now,
                     has_persisted_baseline_profiles=has_persisted_baseline,
@@ -1944,6 +2058,9 @@ def _execute_target(
                 else {}
             )
             _begin_stage("daily_profiles_ms")
+            # Capture observation time immediately before reading source data so
+            # settlement reflects when source data was actually observed.
+            source_observed_at_text = _utc_now().isoformat()
             (
                 daily_quality_profile_rows,
                 daily_class_quality_profile_rows,
@@ -1971,41 +2088,66 @@ def _execute_target(
                 [str(metadata["window_end"]) for metadata in metadata_list],
                 default=range_end or bounded_max_date or data_max_date or derivation_start,
             )
-            earliest_due_end = min(
-                (str(metadata["window_end"]) for metadata in metadata_list),
-                default="",
-            )
-            latest_due_end = max(
-                (str(metadata["window_end"]) for metadata in metadata_list),
-                default="",
-            )
-            max_existing_end = max(
-                (str(key[3]) for key in (existing_window_keys or ())),
-                default="",
-            )
-            is_interior_gap_heal = bool(
-                target.scope == "drift_quality"
-                and max_existing_end
-                and latest_due_end
-                and latest_due_end < max_existing_end
-            )
-            is_rescoring_existing = bool(
-                target.scope == "drift_quality"
-                and existing_window_keys
-                and earliest_due_end
-                and any(str(key[3]) >= earliest_due_end for key in existing_window_keys)
-            )
-            prior_open_incidents = (
-                _resolve_prior_open_incidents(
+            if target.scope == "drift_quality":
+                settled_existing_keys = effective_existing_window_keys or set()
+                max_settled_existing_end = max(
+                    (str(key[3]) for key in settled_existing_keys),
+                    default="",
+                )
+                incident_metadata_list = (
+                    [
+                        metadata
+                        for metadata in metadata_list
+                        if str(metadata["window_end"]) > max_settled_existing_end
+                    ]
+                    if max_settled_existing_end
+                    else list(metadata_list)
+                )
+                incident_window_id_tuple = tuple(
+                    str(metadata["window_id"])
+                    for metadata in incident_metadata_list
+                    if str(metadata.get("window_id") or "")
+                )
+                incident_window_ids: frozenset[str] | None = frozenset(incident_window_id_tuple)
+                is_interior_gap_heal = not incident_metadata_list
+                replace_current_incidents: bool | None = bool(incident_metadata_list)
+                incident_history_replace_window_ids: tuple[str, ...] | None = (
+                    incident_window_id_tuple
+                )
+                earliest_incident_end = min(
+                    (str(metadata["window_end"]) for metadata in incident_metadata_list),
+                    default="",
+                )
+                is_rescoring_existing = bool(
+                    existing_window_keys
+                    and earliest_incident_end
+                    and any(str(key[3]) >= earliest_incident_end for key in existing_window_keys)
+                )
+                prior_open_incidents = _resolve_prior_open_incidents(
                     repository,
                     config.model_key,
-                    earliest_due_end=earliest_due_end,
+                    earliest_due_end=earliest_incident_end,
                     is_interior_gap_heal=is_interior_gap_heal,
                     is_rescoring_existing=is_rescoring_existing,
                 )
-                if target.scope == "drift_quality"
-                else {}
-            )
+            elif target.scope == "performance_repair":
+                incident_metadata_list = []
+                incident_window_ids = frozenset()
+                is_interior_gap_heal = False
+                replace_current_incidents = False
+                incident_history_replace_window_ids = ()
+                prior_open_incidents = {}
+            else:
+                incident_metadata_list = list(metadata_list)
+                incident_window_ids = None
+                is_interior_gap_heal = False
+                replace_current_incidents = True
+                incident_history_replace_window_ids = tuple(
+                    str(metadata["window_id"])
+                    for metadata in metadata_list
+                    if str(metadata.get("window_id") or "")
+                )
+                prior_open_incidents = {}
             if hasattr(repository, "derive_refresh_result_from_daily_profile_rows"):
                 derive_method = repository.derive_refresh_result_from_daily_profile_rows
                 derive_kwargs: dict[str, object] = {
@@ -2025,11 +2167,16 @@ def _execute_target(
                     "include_performance": include_performance,
                 }
                 derive_sig = inspect.signature(derive_method)
-                if "scope" in derive_sig.parameters or any(
+                accepts_var_kwargs = any(
                     param.kind == inspect.Parameter.VAR_KEYWORD
                     for param in derive_sig.parameters.values()
-                ):
+                )
+                if accepts_var_kwargs or "scope" in derive_sig.parameters:
                     derive_kwargs["scope"] = target.scope
+                if accepts_var_kwargs or "source_observed_at" in derive_sig.parameters:
+                    derive_kwargs["source_observed_at"] = source_observed_at_text
+                if accepts_var_kwargs or "incident_window_ids" in derive_sig.parameters:
+                    derive_kwargs["incident_window_ids"] = incident_window_ids
                 derived_result = derive_method(**derive_kwargs)
             else:
                 merged_daily_quality_rows = list(daily_quality_profile_rows)
@@ -2125,18 +2272,40 @@ def _execute_target(
                     daily_class_feature_profile_rows=daily_class_feature_profile_rows,
                     daily_label_metric_rows=daily_label_metric_rows,
                     computed_at=computed_at_text,
+                    source_observed_at=source_observed_at_text,
                     prior_open_incidents=prior_open_incidents,
                     include_drift_quality=include_drift_quality,
                     include_performance=include_performance,
+                    incident_window_ids=incident_window_ids,
                 )
+
+            observed_window_rows = [
+                {
+                    **row,
+                    "source_observed_at": row.get("source_observed_at") or source_observed_at_text,
+                }
+                for row in derived_result.window_rows
+            ]
+            if is_interior_gap_heal or not include_drift_quality:
+                final_incident_rows = []
+                final_incident_history_rows = []
+            elif incident_window_ids is not None:
+                final_incident_rows = derived_result.incident_rows
+                final_incident_history_rows = [
+                    row
+                    for row in derived_result.incident_history_rows
+                    if str(row.get("window_id") or "") in incident_window_ids
+                ]
+            else:
+                final_incident_rows = derived_result.incident_rows
+                final_incident_history_rows = derived_result.incident_history_rows
 
             result = replace(
                 derived_result,
                 quality_rows=quality_rows,
-                incident_rows=[] if is_interior_gap_heal else derived_result.incident_rows,
-                incident_history_rows=(
-                    [] if is_interior_gap_heal else derived_result.incident_history_rows
-                ),
+                window_rows=observed_window_rows,
+                incident_rows=final_incident_rows,
+                incident_history_rows=final_incident_history_rows,
                 daily_quality_profile_rows=(
                     daily_quality_profile_rows or derived_result.daily_quality_profile_rows
                 ),
@@ -2158,6 +2327,8 @@ def _execute_target(
                     daily_label_metric_rows or derived_result.daily_label_metric_rows
                 ),
                 performance_bin_specs=performance_bin_specs or derived_result.performance_bin_specs,
+                replace_current_incidents=replace_current_incidents,
+                incident_history_replace_window_ids=incident_history_replace_window_ids,
             )
 
             if not any(

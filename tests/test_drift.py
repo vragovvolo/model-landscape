@@ -577,3 +577,36 @@ def test_histogram_edges_compatible_degenerate_interior_and_large_offset_shifts(
     assert not histogram_edges_compatible(
         np.array([0.0, 1.0]), np.array([0.0, 1.0 + 1e-12]), rtol=0.0, atol=0.0
     )
+
+
+@pytest.mark.parametrize(
+    "bad_version",
+    [None, "1", "99", 99, 0, True, False, 1.0, 1.5, [1], {"version": 1}],
+)
+def test_parse_numeric_histogram_rejects_invalid_or_null_schema_version(
+    bad_version: object,
+) -> None:
+    payload = {
+        "schema_version": bad_version,
+        "edges": [0.0, 1.0, 2.0],
+        "counts": [40, 60],
+        "sample_values": [],
+    }
+
+    assert parse_numeric_histogram(payload) is None
+    assert parse_numeric_histogram(json.dumps(payload)) is None
+
+
+def test_parse_numeric_histogram_accepts_absent_key_and_integer_schema_version() -> None:
+    unversioned = {"edges": [0.0, 1.0, 2.0], "counts": [40, 60]}
+    versioned = {
+        "schema_version": HISTOGRAM_SCHEMA_VERSION,
+        "edges": [0.0, 1.0, 2.0],
+        "counts": [40, 60],
+    }
+
+    for candidate in (unversioned, json.dumps(unversioned), versioned, json.dumps(versioned)):
+        parsed = parse_numeric_histogram(candidate)
+        assert parsed is not None
+        assert parsed.schema_version == HISTOGRAM_SCHEMA_VERSION
+        assert parsed.total_count == 100.0

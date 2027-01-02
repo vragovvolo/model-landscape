@@ -33,6 +33,7 @@ from model_landscape.services.class_filters import (
 from model_landscape.services.control_plane import (
     ControlPlaneRepository,
     _is_not_found_error,
+    _parse_utc_timestamp,
     _resolve_source_labels_join_col,
 )
 from model_landscape.services.incidents import build_incident_history, build_incidents
@@ -329,6 +330,7 @@ WINDOW_WRITE_SCHEMA = StructType(
         StructField("baseline_end", StringType(), False),
         StructField("baseline_kind", StringType(), False),
         StructField("created_at", StringType(), False),
+        StructField("source_observed_at", StringType(), True),
         StructField("source_run_id", StringType(), False),
     ]
 )
@@ -456,6 +458,7 @@ INCIDENT_HISTORY_SCHEMA = StructType(
 
 _NULL_RATE_SCHEMA = MapType(StringType(), DoubleType(), True)
 _CATEGORICAL_COUNTS_SCHEMA = MapType(StringType(), DoubleType(), True)
+_RAW_JSON_MAP_SCHEMA = MapType(StringType(), StringType(), True)
 _NUMERIC_DISTRIBUTION_SCHEMA = StructType(
     [
         StructField("schema_version", LongType(), True),
@@ -464,6 +467,41 @@ _NUMERIC_DISTRIBUTION_SCHEMA = StructType(
         StructField("sample_values", ArrayType(DoubleType()), True),
     ]
 )
+_SCHEMA_VERSION_KEY_PATTERN = r'(?:^|,|\{)\s*"schema_version"\s*:'
+_SCHEMA_VERSION_INT_PATTERN = (
+    rf'(?:^|,|\{{)\s*"schema_version"\s*:\s*{HISTOGRAM_SCHEMA_VERSION}\s*(?:,|\}})'
+)
+
+
+def _numeric_distribution_version_valid_expr(
+    *,
+    distribution_col_name: str = "distribution_json",
+    raw_map_col_name: str = "_distribution_raw_map",
+    payload_col_name: str = "_distribution_payload",
+):
+    raw_map = F.col(raw_map_col_name)
+    distribution_col = F.col(distribution_col_name)
+    map_has_key = F.coalesce(F.map_contains_key(raw_map, F.lit("schema_version")), F.lit(False))
+    json_has_key = F.coalesce(distribution_col.rlike(_SCHEMA_VERSION_KEY_PATTERN), F.lit(False))
+    has_version_key = map_has_key | json_has_key
+    parsed_version = F.col(f"{payload_col_name}.schema_version")
+    raw_version_str = F.element_at(raw_map, F.lit("schema_version"))
+    exact_int_token = distribution_col.rlike(_SCHEMA_VERSION_INT_PATTERN)
+    return F.coalesce(
+        raw_map.isNotNull()
+        & (
+            (~has_version_key)
+            | (
+                has_version_key
+                & parsed_version.isNotNull()
+                & (parsed_version == F.lit(HISTOGRAM_SCHEMA_VERSION))
+                & raw_version_str.isNotNull()
+                & (raw_version_str == F.lit(str(HISTOGRAM_SCHEMA_VERSION)))
+                & exact_int_token
+            )
+        ),
+        F.lit(False),
+    )
 
 
 def _spark_col(name: str):
@@ -711,12 +749,19 @@ class SparkRefreshRepository(ControlPlaneRepository):
         source_run_id: str | None = None,
         default_model_key: str | None = None,
     ) -> DataFrame:
-        payload = [{**row, "source_run_id": source_run_id or ""} for row in rows]
+        payload = [
+            {
+                **row,
+                "source_observed_at": str(row.get("source_observed_at") or "").strip() or None,
+                "source_run_id": source_run_id or "",
+            }
+            for row in rows
+        ]
         return self._typed_df_from_rows(
             payload,
             schema=WINDOW_WRITE_SCHEMA,
             date_columns=("window_start", "window_end", "baseline_start", "baseline_end"),
-            timestamp_columns=("created_at",),
+            timestamp_columns=("created_at", "source_observed_at"),
             default_model_key=default_model_key,
             row_kind="comparison_window",
         )
@@ -1221,14 +1266,32 @@ class SparkRefreshRepository(ControlPlaneRepository):
             return None
         return f"{row['watermark']}|{int(row['label_count'] or 0)}"
 
-    def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
+    def get_existing_window_observations(
+        self, model_key: str
+    ) -> dict[tuple[str, str, str, str], str | None]:
         generation_id = self.get_latest_published_generation_id(model_key)
         if not generation_id:
-            return set()
+            return {}
         try:
+            table_df = self._read_table(self._table_names.comparison_windows)
+            table_columns = set(table_df.columns)
+            iso_utc_format = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX"
+            source_observed_expr = (
+                F.date_format(F.to_timestamp(F.col("source_observed_at")), iso_utc_format).alias(
+                    "source_observed_at"
+                )
+                if "source_observed_at" in table_columns
+                else F.lit(None).cast("string").alias("source_observed_at")
+            )
+            created_at_expr = (
+                F.date_format(F.to_timestamp(F.col("created_at")), iso_utc_format).alias(
+                    "created_at"
+                )
+                if "created_at" in table_columns
+                else F.lit(None).cast("string").alias("created_at")
+            )
             frame = (
-                self._read_table(self._table_names.comparison_windows)
-                .filter(
+                table_df.filter(
                     (F.col("model_key") == F.lit(model_key))
                     & (F.col("source_run_id") == F.lit(generation_id))
                 )
@@ -1237,6 +1300,8 @@ class SparkRefreshRepository(ControlPlaneRepository):
                     F.date_format(F.col("baseline_end"), "yyyy-MM-dd").alias("baseline_end"),
                     F.date_format(F.col("window_start"), "yyyy-MM-dd").alias("window_start"),
                     F.date_format(F.col("window_end"), "yyyy-MM-dd").alias("window_end"),
+                    source_observed_expr,
+                    created_at_expr,
                 )
                 .distinct()
             )
@@ -1277,15 +1342,34 @@ class SparkRefreshRepository(ControlPlaneRepository):
                 if not _is_not_found_error(error):
                     raise
                 rows = []
-        return {
-            (
+        observations: dict[tuple[str, str, str, str], str | None] = {}
+        for row in rows:
+            key = (
                 _iso_date(row["baseline_start"]) or "",
                 _iso_date(row["baseline_end"]) or "",
                 _iso_date(row["window_start"]) or "",
                 _iso_date(row["window_end"]) or "",
             )
-            for row in rows
-        }
+            observed_raw = row.get("source_observed_at")
+            created_raw = row.get("created_at")
+            raw_text = (
+                (str(observed_raw).strip() if observed_raw is not None else "")
+                or (str(created_raw).strip() if created_raw is not None else "")
+                or None
+            )
+            parsed_ts = _parse_utc_timestamp(raw_text)
+            observed_text = parsed_ts.isoformat() if parsed_ts is not None else raw_text
+            if key not in observations:
+                observations[key] = observed_text
+            elif observed_text is not None:
+                previous_ts = _parse_utc_timestamp(observations[key])
+                current_ts = _parse_utc_timestamp(observed_text)
+                if previous_ts is None or (current_ts is not None and current_ts > previous_ts):
+                    observations[key] = observed_text
+        return observations
+
+    def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
+        return set(self.get_existing_window_observations(model_key).keys())
 
     def get_latest_published_generation_id(self, model_key: str) -> str | None:
         try:
@@ -2232,11 +2316,22 @@ class SparkRefreshRepository(ControlPlaneRepository):
             if str(row.get("window_id") or "")
         }
         quality_windows = {str(row.get("window_id") or "") for row in result.quality_history_rows}
-        incident_history_windows = window_ids | {
-            str(row.get("window_id") or "")
-            for row in result.incident_history_rows
-            if str(row.get("window_id") or "")
-        }
+        if result.incident_history_replace_window_ids is not None:
+            incident_history_windows = {
+                str(window_id or "")
+                for window_id in result.incident_history_replace_window_ids
+                if str(window_id or "")
+            } | {
+                str(row.get("window_id") or "")
+                for row in result.incident_history_rows
+                if str(row.get("window_id") or "")
+            }
+        else:
+            incident_history_windows = window_ids | {
+                str(row.get("window_id") or "")
+                for row in result.incident_history_rows
+                if str(row.get("window_id") or "")
+            }
         daily_quality_dates = {
             str(row.get("profile_date") or "")
             for row in result.daily_quality_profile_rows
@@ -2309,19 +2404,23 @@ class SparkRefreshRepository(ControlPlaneRepository):
             self._table_names.daily_label_metrics, "profile_date", daily_label_metric_dates
         )
 
-        should_replace_incidents = bool(result.incident_rows or result.incident_history_rows)
-        if not should_replace_incidents and result.window_rows:
-            max_result_window_end = max(
-                (str(row.get("window_end") or "") for row in result.window_rows),
-                default="",
-            )
-            max_persisted_window_end = max(
-                (str(key[3]) for key in self.get_existing_window_keys(model_key)),
-                default="",
-            )
-            should_replace_incidents = not max_persisted_window_end or (
-                bool(max_result_window_end) and max_result_window_end >= max_persisted_window_end
-            )
+        if result.replace_current_incidents is not None:
+            should_replace_incidents = bool(result.replace_current_incidents)
+        else:
+            should_replace_incidents = bool(result.incident_rows or result.incident_history_rows)
+            if not should_replace_incidents and result.window_rows:
+                max_result_window_end = max(
+                    (str(row.get("window_end") or "") for row in result.window_rows),
+                    default="",
+                )
+                max_persisted_window_end = max(
+                    (str(key[3]) for key in self.get_existing_window_keys(model_key)),
+                    default="",
+                )
+                should_replace_incidents = not max_persisted_window_end or (
+                    bool(max_result_window_end)
+                    and max_result_window_end >= max_persisted_window_end
+                )
         if should_replace_incidents:
             self._delete_where(
                 self._table_names.incidents,
@@ -2873,15 +2972,60 @@ class SparkRefreshRepository(ControlPlaneRepository):
         if not numeric_features:
             return []
         empty_array = F.array().cast(ArrayType(DoubleType()))
-        schema_version = F.col("_distribution_payload.schema_version")
-        numeric_df = (
+        candidate_numeric_df = (
             feature_df.filter(F.col("feature_kind") == F.lit("numeric"))
             .filter(F.col("feature_name").isin(list(numeric_features)))
+            .withColumn(
+                "_distribution_raw_map",
+                F.from_json(F.col("distribution_json"), _RAW_JSON_MAP_SCHEMA),
+            )
             .withColumn(
                 "_distribution_payload",
                 F.from_json(F.col("distribution_json"), _NUMERIC_DISTRIBUTION_SCHEMA),
             )
-            .filter(schema_version.isNull() | (schema_version == F.lit(HISTOGRAM_SCHEMA_VERSION)))
+            .withColumn(
+                "_schema_version_valid",
+                _numeric_distribution_version_valid_expr(),
+            )
+        )
+        version_summary = candidate_numeric_df.agg(
+            F.sum(
+                F.when(
+                    F.col("_schema_version_valid")
+                    & F.col("_distribution_payload.counts").isNotNull()
+                    & F.col("_distribution_payload.edges").isNotNull()
+                    & (F.size(F.col("_distribution_payload.counts")) > 0)
+                    & (
+                        F.size(F.col("_distribution_payload.edges"))
+                        == (F.size(F.col("_distribution_payload.counts")) + F.lit(1))
+                    ),
+                    F.lit(1),
+                ).otherwise(F.lit(0))
+            ).alias("valid_rows"),
+            F.sum(
+                F.when(
+                    F.col("distribution_json").isNotNull()
+                    & (F.trim(F.col("distribution_json")) != F.lit(""))
+                    & (~F.col("_schema_version_valid")),
+                    F.lit(1),
+                ).otherwise(F.lit(0))
+            ).alias("rejected_version_rows"),
+        ).first()
+        rejected_version_rows = (
+            int(version_summary["rejected_version_rows"] or 0) if version_summary else 0
+        )
+        valid_rows = int(version_summary["valid_rows"] or 0) if version_summary else 0
+        if rejected_version_rows > 0:
+            logger.warning(
+                "Rejected %d numeric feature profile row(s) with incompatible or malformed "
+                "histogram schema_version for model %s",
+                rejected_version_rows,
+                config.model_key,
+            )
+        if valid_rows <= 0:
+            return []
+        numeric_df = (
+            candidate_numeric_df.filter(F.col("_schema_version_valid"))
             .withColumn(
                 "_hist_edges",
                 F.when(
@@ -2899,8 +3043,6 @@ class SparkRefreshRepository(ControlPlaneRepository):
             .filter(F.size(F.col("_hist_counts")) > 0)
             .filter(F.size(F.col("_hist_edges")) == (F.size(F.col("_hist_counts")) + F.lit(1)))
         )
-        if not numeric_df.take(1):
-            return []
         window_cols = [
             "window_id",
             "model_key",
@@ -3164,10 +3306,12 @@ class SparkRefreshRepository(ControlPlaneRepository):
         derivation_start: str,
         derivation_end: str,
         computed_at: str,
+        source_observed_at: str | None = None,
         prior_open_incidents: dict[tuple[str, str, str], dict[str, Any]] | None = None,
         include_drift_quality: bool = True,
         include_performance: bool = True,
         scope: str | None = None,
+        incident_window_ids: set[str] | frozenset[str] | None = None,
     ) -> RefreshResult:
         metadata_df = self._metadata_df(metadata_list, default_model_key=config.model_key)
         current_quality_df = self._daily_quality_profile_df_from_rows(
@@ -3224,6 +3368,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
                     "baseline_end": metadata["baseline_end"],
                     "baseline_kind": metadata["baseline_kind"],
                     "created_at": computed_at,
+                    "source_observed_at": source_observed_at,
                 }
                 for metadata in metadata_list
             ]
@@ -3261,29 +3406,55 @@ class SparkRefreshRepository(ControlPlaneRepository):
             if include_performance and config.contract.label_col
             else []
         )
-        latest_window_end = max((metadata["window_end"] for metadata in metadata_list), default="")
-        incident_rows = (
-            build_incidents(
-                [
+        if include_drift_quality:
+            if incident_window_ids is None:
+                incident_window_rows = window_rows
+                incident_drift_rows = drift_rows
+            elif not incident_window_ids:
+                incident_window_rows = []
+                incident_drift_rows = []
+            else:
+                incident_window_rows = [
+                    row
+                    for row in window_rows
+                    if str(row.get("window_id") or "") in incident_window_ids
+                ]
+                incident_drift_rows = [
                     row
                     for row in drift_rows
-                    if str(row.get("window_end") or "") == latest_window_end
-                ],
-                thresholds=config.threshold_overrides,
+                    if str(row.get("window_id") or "") in incident_window_ids
+                ]
+            latest_incident_window_end = max(
+                (str(row.get("window_end") or "") for row in incident_window_rows),
+                default="",
             )
-            if include_drift_quality
-            else []
-        )
-        incident_history_rows = (
-            build_incident_history(
-                drift_rows,
-                window_rows,
-                prior_open_incidents=prior_open_incidents,
-                thresholds=config.threshold_overrides,
+            latest_drift_rows = (
+                [
+                    row
+                    for row in incident_drift_rows
+                    if str(row.get("window_end") or "") == latest_incident_window_end
+                ]
+                if latest_incident_window_end
+                else []
             )
-            if include_drift_quality
-            else []
-        )
+            incident_rows = (
+                build_incidents(latest_drift_rows, thresholds=config.threshold_overrides)
+                if incident_window_rows
+                else []
+            )
+            incident_history_rows = (
+                build_incident_history(
+                    incident_drift_rows,
+                    incident_window_rows,
+                    prior_open_incidents=prior_open_incidents,
+                    thresholds=config.threshold_overrides,
+                )
+                if incident_window_rows
+                else []
+            )
+        else:
+            incident_rows = []
+            incident_history_rows = []
         return RefreshResult(
             drift_rows=drift_rows,
             quality_rows=[],

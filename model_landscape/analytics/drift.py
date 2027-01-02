@@ -54,14 +54,14 @@ def parse_numeric_histogram(payload: Mapping[str, Any] | str | None) -> NumericH
             return None
     if not isinstance(parsed, Mapping):
         return None
-    raw_version = parsed.get("schema_version")
-    if raw_version is None:
+    if "schema_version" not in parsed:
         version = HISTOGRAM_SCHEMA_VERSION
-    elif isinstance(raw_version, bool) or not isinstance(raw_version, int):
-        return None
-    elif raw_version != HISTOGRAM_SCHEMA_VERSION:
-        return None
     else:
+        raw_version = parsed["schema_version"]
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            return None
+        if raw_version != HISTOGRAM_SCHEMA_VERSION:
+            return None
         version = raw_version
     edges = _coerce_finite_float_array(parsed.get("edges"))
     counts = _coerce_finite_float_array(parsed.get("counts"))
