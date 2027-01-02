@@ -6,7 +6,12 @@ from typing import Any
 
 import numpy as np
 
-from model_landscape.lens._models import booster_class_scores, is_booster
+from model_landscape.lens._models import (
+    booster_class_scores,
+    booster_predict_labels,
+    is_booster,
+    is_hard_label_booster,
+)
 
 
 def squeeze_1d(values: Any) -> np.ndarray:
@@ -92,12 +97,16 @@ def predict_labels(model: Any, X: Any, classes: list[Any]) -> np.ndarray:
     """Return predicted class labels from a fitted classifier.
 
     For sklearn-compatible models calls ``model.predict(X)`` directly. For
-    Booster instances, derives labels from :func:`predict_scores` — either
-    comparing class-1 vs class-0 scores for binary (0.5 for probabilities,
-    0.0 for margins) or ``argmax`` for multi-class — and maps the resulting
-    indices back through ``classes``.
+    Booster instances, maps hard-label objectives (such as ``binary:hinge``
+    and ``multi:softmax``) directly through ``classes``, and otherwise derives
+    labels from :func:`booster_class_scores` — either comparing class-1 vs
+    class-0 scores for binary (0.5 for probabilities, 0.0 for margins) or
+    ``argmax`` for multi-class — and maps the resulting indices back through
+    ``classes``.
     """
     if is_booster(model):
+        if is_hard_label_booster(model):
+            return booster_predict_labels(model, X, classes)
         scores = booster_class_scores(model, X)
         if len(classes) == 2:
             if scores.ndim == 2 and scores.shape[1] == 2:

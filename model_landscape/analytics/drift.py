@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -75,6 +76,35 @@ def parse_numeric_histogram(payload: Mapping[str, Any] | str | None) -> NumericH
     return NumericHistogram(edges=edges, counts=counts, schema_version=version)
 
 
+def _local_edge_widths(arr_a: np.ndarray, arr_b: np.ndarray) -> np.ndarray:
+    diffs_a = np.diff(arr_a)
+    diffs_b = np.diff(arr_b)
+    span_a = float(arr_a[-1] - arr_a[0])
+    span_b = float(arr_b[-1] - arr_b[0])
+    finite_spans = [s for s in (span_a, span_b) if math.isfinite(s) and s > 0.0]
+    fallback = min(finite_spans) if finite_spans else float(np.finfo(float).max)
+    n_edges = len(arr_a)
+    widths = np.empty(n_edges, dtype=float)
+    for i in range(n_edges):
+        candidates: list[float] = []
+        if i > 0:
+            left_a = float(diffs_a[i - 1])
+            left_b = float(diffs_b[i - 1])
+            if left_a > 0.0 and math.isfinite(left_a):
+                candidates.append(left_a)
+            if left_b > 0.0 and math.isfinite(left_b):
+                candidates.append(left_b)
+        if i < n_edges - 1:
+            right_a = float(diffs_a[i])
+            right_b = float(diffs_b[i])
+            if right_a > 0.0 and math.isfinite(right_a):
+                candidates.append(right_a)
+            if right_b > 0.0 and math.isfinite(right_b):
+                candidates.append(right_b)
+        widths[i] = min(candidates) if candidates else fallback
+    return widths
+
+
 def histogram_edges_compatible(
     edges_a: np.ndarray,
     edges_b: np.ndarray,
@@ -86,27 +116,96 @@ def histogram_edges_compatible(
     arr_b = np.asarray(edges_b, dtype=float)
     if arr_a.ndim != 1 or arr_b.ndim != 1 or len(arr_a) < 2 or len(arr_a) != len(arr_b):
         return False
-    return bool(np.allclose(arr_a, arr_b, rtol=rtol, atol=atol))
+    if not (np.all(np.isfinite(arr_a)) and np.all(np.isfinite(arr_b))):
+        return False
+    diffs_a = np.diff(arr_a)
+    diffs_b = np.diff(arr_b)
+    if np.any(diffs_a < 0.0) or np.any(diffs_b < 0.0):
+        return False
+    if np.array_equal(arr_a, arr_b):
+        return True
+
+    rtol_eff = max(float(rtol), 0.0)
+    atol_eff = max(float(atol), 0.0)
+    if rtol_eff == 0.0 and atol_eff == 0.0:
+        return False
+
+    span_a = float(arr_a[-1] - arr_a[0])
+    span_b = float(arr_b[-1] - arr_b[0])
+    if span_a == 0.0 and span_b == 0.0:
+        max_mag = max(abs(float(arr_a[0])), abs(float(arr_b[0])))
+        if max_mag == 0.0:
+            return True
+        const_tol = atol_eff if rtol_eff == 0.0 else float(32.0 * np.spacing(max_mag))
+        return bool(abs(float(arr_a[0]) - float(arr_b[0])) <= const_tol)
+    if span_a == 0.0 or span_b == 0.0:
+        return False
+
+    if float(arr_a[-1]) < float(arr_b[0]) or float(arr_b[-1]) < float(arr_a[0]):
+        return False
+
+    zero_a = diffs_a == 0.0
+    zero_b = diffs_b == 0.0
+    if np.any(zero_a != zero_b):
+        return False
+
+    local_widths = _local_edge_widths(arr_a, arr_b)
+    max_mags = np.maximum(np.abs(arr_a), np.abs(arr_b))
+    ulp_floor = 16.0 * np.spacing(max_mags)
+    if rtol_eff == 0.0:
+        tol = np.minimum(atol_eff, 0.01 * local_widths)
+    else:
+        base_tol = np.minimum(rtol_eff * local_widths, 0.01 * local_widths)
+        tol = np.minimum(np.maximum(base_tol, ulp_floor), 0.01 * local_widths)
+
+    if np.any(zero_a):
+        incident_zero = np.zeros(len(arr_a), dtype=bool)
+        incident_zero[:-1] |= zero_a
+        incident_zero[1:] |= zero_a
+        tol = np.where(incident_zero, np.minimum(tol, ulp_floor), tol)
+
+    return bool(np.all(np.abs(arr_a - arr_b) <= tol))
 
 
 def _merge_common_edges(edge_arrays: Sequence[np.ndarray], *, atol: float = 1e-9) -> np.ndarray:
-    arrays = [np.asarray(arr, dtype=float) for arr in edge_arrays]
+    arrays = [np.asarray(arr, dtype=float) for arr in edge_arrays if len(arr) > 0]
+    if not arrays:
+        return np.array([], dtype=float)
     combined = np.sort(np.concatenate(arrays))
     if len(combined) == 0:
         return np.array([], dtype=float)
+
+    pos_widths: list[float] = []
+    for arr in arrays:
+        if len(arr) >= 2:
+            diffs = np.diff(arr)
+            positive = diffs[(diffs > 0.0) & np.isfinite(diffs)]
+            if positive.size > 0:
+                pos_widths.append(float(np.min(positive)))
+    min_pos_width = min(pos_widths) if pos_widths else 0.0
+    rel_tol = max(float(atol), 0.0)
+
     deduped = [float(combined[0])]
     for edge in combined[1:]:
         value = float(edge)
-        scale = max(1.0, abs(value), abs(deduped[-1]))
-        if value - deduped[-1] > atol * scale:
+        prev = deduped[-1]
+        ulp_tol = float(16.0 * np.spacing(max(abs(value), abs(prev))))
+        if min_pos_width > 0.0:
+            width_tol = min(rel_tol * min_pos_width, 0.01 * min_pos_width)
+            edge_tol = min(max(ulp_tol, width_tol), 0.01 * min_pos_width)
+        else:
+            edge_tol = ulp_tol
+        if value - prev > edge_tol:
             deduped.append(value)
+
     if len(deduped) == 1:
         return np.array([deduped[0], deduped[0]], dtype=float)
     if len(deduped) == 2 and any(
         len(arr) >= 2 and bool(np.any(np.diff(arr) <= 0.0)) for arr in arrays
     ):
-        midpoint = 0.5 * (deduped[0] + deduped[1])
-        return np.array([deduped[0], midpoint, deduped[1]], dtype=float)
+        midpoint = deduped[0] + 0.5 * (deduped[1] - deduped[0])
+        if deduped[0] < midpoint < deduped[1]:
+            return np.array([deduped[0], midpoint, deduped[1]], dtype=float)
     return np.asarray(deduped, dtype=float)
 
 

@@ -10,6 +10,7 @@ import pytest
 from model_landscape.analytics.drift import (
     HISTOGRAM_SCHEMA_VERSION,
     NumericHistogram,
+    _merge_common_edges,
     compute_feature_drift,
     compute_histogram_distribution_metrics,
     compute_histogram_ks,
@@ -396,3 +397,183 @@ def test_aggregate_numeric_profile_rows_keeps_all_rows_have_samples_with_all_nul
 
     assert stats["all_rows_have_samples"] is True
     assert stats["sample_values"].tolist() == [1.0, 2.0, 3.0]
+
+
+def test_histogram_metrics_are_translation_invariant_for_disjoint_and_overlapping_supports() -> (
+    None
+):
+    base_a = np.linspace(0.0, 1.0, 11)
+    base_b = np.linspace(3.0, 4.0, 11)
+    counts = np.full(10, 10.0)
+
+    h_a0 = NumericHistogram(edges=base_a, counts=counts)
+    h_b0 = NumericHistogram(edges=base_b, counts=counts)
+    assert not histogram_edges_compatible(h_a0.edges, h_b0.edges)
+    ref_psi, ref_kl, ref_js = compute_histogram_distribution_metrics(h_a0, h_b0)
+    ref_ks = compute_histogram_ks(h_a0, h_b0)
+    assert ref_ks == pytest.approx(1.0, abs=1e-9)
+    assert ref_psi > 10.0
+    assert ref_js == pytest.approx(1.0, abs=1e-4)
+
+    for offset in (1_000_000.0, -1_000_000.0):
+        h_a = NumericHistogram(edges=base_a + offset, counts=counts)
+        h_b = NumericHistogram(edges=base_b + offset, counts=counts)
+        assert not histogram_edges_compatible(h_a.edges, h_b.edges)
+        psi, kl, js = compute_histogram_distribution_metrics(h_a, h_b)
+        ks = compute_histogram_ks(h_a, h_b)
+        assert psi == pytest.approx(ref_psi, rel=1e-6, abs=1e-6)
+        assert kl == pytest.approx(ref_kl, rel=1e-6, abs=1e-6)
+        assert js == pytest.approx(ref_js, rel=1e-6, abs=1e-6)
+        assert ks == pytest.approx(ref_ks, abs=1e-6)
+
+    ov_a = np.linspace(0.0, 1.0, 11)
+    ov_b = np.linspace(0.25, 1.25, 11)
+    counts_a = np.arange(1.0, 11.0)
+    counts_b = np.arange(10.0, 0.0, -1.0)
+    ov_ref_psi, ov_ref_kl, ov_ref_js = compute_histogram_distribution_metrics(
+        NumericHistogram(edges=ov_a, counts=counts_a),
+        NumericHistogram(edges=ov_b, counts=counts_b),
+    )
+    ov_ref_ks = compute_histogram_ks(
+        NumericHistogram(edges=ov_a, counts=counts_a),
+        NumericHistogram(edges=ov_b, counts=counts_b),
+    )
+
+    for offset in (1_000_000.0, -1_000_000.0):
+        h_a = NumericHistogram(edges=ov_a + offset, counts=counts_a)
+        h_b = NumericHistogram(edges=ov_b + offset, counts=counts_b)
+        assert not histogram_edges_compatible(h_a.edges, h_b.edges)
+        psi, kl, js = compute_histogram_distribution_metrics(h_a, h_b)
+        ks = compute_histogram_ks(h_a, h_b)
+        assert psi == pytest.approx(ov_ref_psi, rel=1e-6, abs=1e-6)
+        assert kl == pytest.approx(ov_ref_kl, rel=1e-6, abs=1e-6)
+        assert js == pytest.approx(ov_ref_js, rel=1e-6, abs=1e-6)
+        assert ks == pytest.approx(ov_ref_ks, abs=1e-6)
+
+
+def test_histogram_metrics_are_positive_scale_invariant() -> None:
+    base_a = np.linspace(0.0, 1.0, 11)
+    base_b = np.linspace(0.4, 1.4, 11)
+    counts_a = np.array([5.0, 10.0, 15.0, 20.0, 25.0, 20.0, 15.0, 10.0, 5.0, 5.0])
+    counts_b = counts_a[::-1].copy()
+
+    ref_h_a = NumericHistogram(edges=base_a, counts=counts_a)
+    ref_h_b = NumericHistogram(edges=base_b, counts=counts_b)
+    ref_psi, ref_kl, ref_js = compute_histogram_distribution_metrics(ref_h_a, ref_h_b)
+    ref_ks = compute_histogram_ks(ref_h_a, ref_h_b)
+
+    for scale in (1e-9, 1e-6, 1e6):
+        h_a = NumericHistogram(edges=base_a * scale, counts=counts_a)
+        h_b = NumericHistogram(edges=base_b * scale, counts=counts_b)
+        assert not histogram_edges_compatible(h_a.edges, h_b.edges)
+        psi, kl, js = compute_histogram_distribution_metrics(h_a, h_b)
+        ks = compute_histogram_ks(h_a, h_b)
+        assert psi == pytest.approx(ref_psi, rel=1e-6, abs=1e-6)
+        assert kl == pytest.approx(ref_kl, rel=1e-6, abs=1e-6)
+        assert js == pytest.approx(ref_js, rel=1e-6, abs=1e-6)
+        assert ks == pytest.approx(ref_ks, abs=1e-6)
+
+    tiny_a = NumericHistogram(edges=base_a * 1e-9, counts=counts_a)
+    tiny_b = NumericHistogram(edges=(base_a + 3.0) * 1e-9, counts=counts_a)
+    assert not histogram_edges_compatible(tiny_a.edges, tiny_b.edges)
+    tiny_psi, _, _ = compute_histogram_distribution_metrics(tiny_a, tiny_b)
+    assert tiny_psi > 10.0
+    assert compute_histogram_ks(tiny_a, tiny_b) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_histogram_compatibility_and_merge_edge_cases() -> None:
+    narrow = 1_000_000.0 + np.linspace(0.0, 1e-4, 11)
+    assert not histogram_edges_compatible(narrow, narrow + 1e-4)
+    assert not histogram_edges_compatible(narrow, narrow + 5e-6)
+    assert histogram_edges_compatible(narrow, narrow + 1e-9)
+
+    assert not histogram_edges_compatible(np.array([1e-10, 1e-10]), np.array([2e-10, 2e-10]))
+    assert not histogram_edges_compatible(np.array([0.0, 0.0]), np.array([1e-12, 1e-12]))
+    assert not histogram_edges_compatible(np.array([1e6, 1e6]), np.array([1e6 + 3.0, 1e6 + 3.0]))
+    assert histogram_edges_compatible(np.array([1e6, 1e6]), np.array([1e6 + 1e-10, 1e6 + 1e-10]))
+    assert not histogram_edges_compatible(np.array([5.0, 5.0]), np.array([5.0, 6.0]))
+    assert not histogram_edges_compatible(np.array([0.0, np.nan]), np.array([0.0, np.nan]))
+    assert not histogram_edges_compatible(np.array([2.0, 1.0]), np.array([2.0, 1.0]))
+
+    merged_tiny = _merge_common_edges([np.array([1e-10, 1e-10]), np.array([2e-10, 2e-10])])
+    assert len(merged_tiny) == 3
+    assert merged_tiny[0] == pytest.approx(1e-10)
+    assert merged_tiny[-1] == pytest.approx(2e-10)
+
+    merged_large = _merge_common_edges(
+        [1e12 + np.array([0.0, 1.0, 2.0]), 1e12 + np.array([3.0, 4.0, 5.0])]
+    )
+    assert len(merged_large) == 6
+
+    tiny_const_a = NumericHistogram(edges=np.array([1e-10, 1e-10]), counts=np.array([50.0]))
+    tiny_const_b = NumericHistogram(edges=np.array([2e-10, 2e-10]), counts=np.array([50.0]))
+    assert compute_histogram_ks(tiny_const_a, tiny_const_b) == pytest.approx(1.0, abs=1e-9)
+
+
+def test_histogram_metrics_identity_symmetry_and_reprojection_mass_conservation() -> None:
+    for offset in (0.0, 1_000_000.0):
+        for scale in (1e-6, 1.0):
+            edges = offset + scale * np.array([0.0, 1.0, 3.0, 6.0])
+            hist = NumericHistogram(edges=edges, counts=np.array([10.0, 35.0, 55.0]))
+            psi, kl, js = compute_histogram_distribution_metrics(hist, hist)
+            ks = compute_histogram_ks(hist, hist)
+            assert psi == pytest.approx(0.0, abs=1e-12)
+            assert kl == pytest.approx(0.0, abs=1e-12)
+            assert js == pytest.approx(0.0, abs=1e-12)
+            assert ks == pytest.approx(0.0, abs=1e-12)
+
+    h1 = NumericHistogram(
+        edges=np.array([0.0, 1.0, 4.0, 5.0]),
+        counts=np.array([30.0, 50.0, 20.0]),
+    )
+    h2 = NumericHistogram(
+        edges=np.array([0.5, 2.0, 3.5, 6.0]),
+        counts=np.array([10.0, 60.0, 30.0]),
+    )
+    psi_12, _, js_12 = compute_histogram_distribution_metrics(h1, h2)
+    psi_21, _, js_21 = compute_histogram_distribution_metrics(h2, h1)
+    assert psi_12 == pytest.approx(psi_21, rel=1e-9, abs=1e-12)
+    assert js_12 == pytest.approx(js_21, rel=1e-9, abs=1e-12)
+    assert compute_histogram_ks(h1, h2) == pytest.approx(compute_histogram_ks(h2, h1), abs=1e-12)
+
+    common = _merge_common_edges([h1.edges, h2.edges])
+    assert reproject_histogram_counts(h1.edges, h1.counts, common).sum() == pytest.approx(
+        h1.total_count
+    )
+    assert reproject_histogram_counts(h2.edges, h2.counts, common).sum() == pytest.approx(
+        h2.total_count
+    )
+
+
+def test_histogram_edges_compatible_degenerate_interior_and_large_offset_shifts() -> None:
+    # Shared zero-width interior bins require ULP-tight matching rather than neighbor width.
+    base_zero = np.array([0.0, 5.0, 5.0, 10.0])
+    assert not histogram_edges_compatible(base_zero, np.array([0.0, 5.00001, 5.00001, 10.0]))
+    assert not histogram_edges_compatible(base_zero, np.array([0.0, 5.0, 5.0001, 10.0]))
+    assert histogram_edges_compatible(base_zero, np.array([0.0, 5.0 + 1e-15, 5.0 + 1e-15, 10.0]))
+
+    # 20% and 7% bin shifts at offset 1e12 must be rejected for both narrow and unit bins.
+    narrow_1e12 = 1e12 + np.linspace(0.0, 0.1, 11)
+    assert not histogram_edges_compatible(narrow_1e12, narrow_1e12 + 0.002)
+    assert not histogram_edges_compatible(narrow_1e12, narrow_1e12 + 0.0007)
+
+    unit_1e12 = 1e12 + np.linspace(0.0, 10.0, 11)
+    assert not histogram_edges_compatible(unit_1e12, unit_1e12 + 0.2)
+    assert not histogram_edges_compatible(unit_1e12, unit_1e12 + 0.07)
+
+    # Explicit rtol=0.0 honors atol (still capped at 1% of local bin width for positive spans).
+    assert histogram_edges_compatible(
+        np.array([0.0, 1.0]), np.array([0.0, 1.0 + 5e-9]), rtol=0.0, atol=1e-8
+    )
+    assert not histogram_edges_compatible(
+        np.array([0.0, 1.0]), np.array([0.0, 1.0 + 5e-8]), rtol=0.0, atol=1e-8
+    )
+    assert histogram_edges_compatible(
+        np.array([5.0, 5.0]), np.array([5.0 + 5e-9, 5.0 + 5e-9]), rtol=0.0, atol=1e-8
+    )
+    assert not histogram_edges_compatible(
+        np.array([5.0, 5.0]), np.array([5.0 + 5e-8, 5.0 + 5e-8]), rtol=0.0, atol=1e-8
+    )
+    assert not histogram_edges_compatible(
+        np.array([0.0, 1.0]), np.array([0.0, 1.0 + 1e-12]), rtol=0.0, atol=0.0
+    )
