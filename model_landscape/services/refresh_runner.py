@@ -34,6 +34,9 @@ RefreshScope = Literal["scheduler", "bootstrap", "drift_quality", "performance_r
 logger = logging.getLogger(__name__)
 
 MAX_FAILURE_BACKOFF_MINUTES = 1440
+RECENT_LATE_ARRIVAL_WINDOW_DAYS = 7
+WindowKey = tuple[str, str, str, str]
+WindowTimestampEntry = tuple[str | None, str | None]
 _ALL_MONITOR_SCOPES: tuple[str, ...] = ("bootstrap", "drift_quality", "performance_repair")
 _TIMING_KWARG_NAMES: tuple[str, ...] = (
     "source_metadata_ms",
@@ -304,15 +307,32 @@ def _normalize_date(value: pd.Timestamp) -> pd.Timestamp:
     return timestamp.normalize()
 
 
+def _coerce_utc_timestamp(value: pd.Timestamp) -> pd.Timestamp:
+    timestamp = pd.Timestamp(value)
+    if timestamp.tzinfo is None:
+        return timestamp.tz_localize(UTC)
+    return timestamp.tz_convert(UTC)
+
+
+def _earliest_timestamp_text(existing: str | None, candidate: str | None) -> str | None:
+    if candidate is None:
+        return existing
+    if existing is None:
+        return candidate
+    existing_ts = _coerce_timestamp(existing)
+    candidate_ts = _coerce_timestamp(candidate)
+    if existing_ts is None:
+        return candidate if candidate_ts is not None else existing
+    if candidate_ts is None:
+        return existing
+    return candidate if candidate_ts < existing_ts else existing
+
+
 def _settle_cutoff_date(now: pd.Timestamp, *, settle_hours: int | None = None) -> str:
     hours = (
         settings.refresh_window_settle_hours if settle_hours is None else max(int(settle_hours), 0)
     )
-    now_utc = pd.Timestamp(now)
-    if now_utc.tzinfo is None:
-        now_utc = now_utc.tz_localize(UTC)
-    else:
-        now_utc = now_utc.tz_convert(UTC)
+    now_utc = _coerce_utc_timestamp(now)
     return (now_utc - timedelta(hours=hours)).date().isoformat()
 
 
@@ -322,11 +342,7 @@ def _window_settlement_boundary(
     hours = (
         settings.refresh_window_settle_hours if settle_hours is None else max(int(settle_hours), 0)
     )
-    end_day = pd.Timestamp(window_end)
-    if end_day.tzinfo is None:
-        end_day = end_day.tz_localize(UTC)
-    else:
-        end_day = end_day.tz_convert(UTC)
+    end_day = _coerce_utc_timestamp(pd.Timestamp(window_end))
     end_of_day = end_day.normalize() + timedelta(days=1)
     return end_of_day + timedelta(hours=hours)
 
@@ -335,41 +351,98 @@ def _is_window_settled(
     window_end: str,
     *,
     observed_at: str | None,
+    first_created_at: str | None = None,
     now: pd.Timestamp,
     settle_hours: int | None = None,
 ) -> bool:
-    now_utc = pd.Timestamp(now)
-    if now_utc.tzinfo is None:
-        now_utc = now_utc.tz_localize(UTC)
-    else:
-        now_utc = now_utc.tz_convert(UTC)
-    boundary = _window_settlement_boundary(window_end, settle_hours=settle_hours)
-    if now_utc < boundary:
-        return False
+    hours = (
+        settings.refresh_window_settle_hours if settle_hours is None else max(int(settle_hours), 0)
+    )
+    now_utc = _coerce_utc_timestamp(now)
+    event_boundary = _window_settlement_boundary(window_end, settle_hours=hours)
+    window_end_date = pd.Timestamp(window_end).date()
+    first_created_ts = _coerce_timestamp(first_created_at)
     observed_ts = _coerce_timestamp(observed_at)
+    arrival_lag_days: int | None = None
+    if first_created_ts is not None:
+        arrival_lag_days = (first_created_ts.date() - window_end_date).days
+    if (
+        first_created_ts is not None
+        and first_created_ts >= event_boundary
+        and arrival_lag_days is not None
+        and arrival_lag_days <= RECENT_LATE_ARRIVAL_WINDOW_DAYS
+    ):
+        effective_boundary = first_created_ts + timedelta(hours=hours)
+    else:
+        effective_boundary = event_boundary
+    if now_utc < effective_boundary:
+        return False
     if observed_ts is not None:
-        return observed_ts >= boundary
-    return str(window_end) < _settle_cutoff_date(now_utc, settle_hours=settle_hours)
+        return observed_ts >= effective_boundary
+    if first_created_ts is not None:
+        return first_created_ts >= effective_boundary
+    return str(window_end) < _settle_cutoff_date(now_utc, settle_hours=hours)
+
+
+def _bootstrap_cohort_created_timestamp(
+    existing_window_timestamps: Mapping[WindowKey, WindowTimestampEntry],
+) -> pd.Timestamp | None:
+    """Return the shared creation timestamp of a multi-window bootstrap cohort.
+
+    Windows created together in an initial multi-window bootstrap share the
+    earliest creation timestamp and settle on the event-time boundary so
+    historical bootstraps do not re-score already-past-boundary windows for
+    ``settle_hours``. Incrementally arriving late windows (as well as
+    single-window bootstraps) do not match this cohort and receive the full
+    ``settle_hours`` arrival-time settlement window.
+    """
+    parsed_entries: list[tuple[str, pd.Timestamp]] = []
+    for key, (_, created_at) in existing_window_timestamps.items():
+        created_ts = _coerce_timestamp(created_at)
+        if created_ts is not None:
+            parsed_entries.append((str(key[3]), created_ts))
+    if len(parsed_entries) < 2:
+        return None
+    earliest_created = min(ts for _, ts in parsed_entries)
+    cohort_ends = {window_end for window_end, ts in parsed_entries if ts == earliest_created}
+    if len(cohort_ends) > 1:
+        return earliest_created
+    return None
 
 
 def _settled_existing_window_keys(
-    existing_window_keys: set[tuple[str, str, str, str]],
+    existing_window_keys: set[WindowKey],
     *,
     now: pd.Timestamp,
     settle_hours: int | None = None,
-    existing_window_observations: Mapping[tuple[str, str, str, str], str | None] | None = None,
-) -> set[tuple[str, str, str, str]]:
+    existing_window_observations: Mapping[WindowKey, str | None] | None = None,
+    existing_window_timestamps: Mapping[WindowKey, WindowTimestampEntry] | None = None,
+) -> set[WindowKey]:
+    timestamps = existing_window_timestamps
     observations = existing_window_observations or {}
-    return {
-        key
-        for key in existing_window_keys
+    bootstrap_created_ts = (
+        _bootstrap_cohort_created_timestamp(timestamps) if timestamps is not None else None
+    )
+    settled: set[tuple[str, str, str, str]] = set()
+    for key in existing_window_keys:
+        if timestamps is not None:
+            observed_at, first_created_at = timestamps.get(key, (None, None))
+            if bootstrap_created_ts is not None:
+                created_ts = _coerce_timestamp(first_created_at)
+                if created_ts is not None and created_ts == bootstrap_created_ts:
+                    first_created_at = None
+        else:
+            observed_at = observations.get(key)
+            first_created_at = None
         if _is_window_settled(
             str(key[3]),
-            observed_at=observations.get(key),
+            observed_at=observed_at,
+            first_created_at=first_created_at,
             now=now,
             settle_hours=settle_hours,
-        )
-    }
+        ):
+            settled.add(key)
+    return settled
 
 
 def _get_existing_window_keys(
@@ -393,27 +466,55 @@ def _get_existing_window_keys(
         return set()
 
 
+def _get_existing_window_timestamps(
+    repository: ControlPlaneRepository,
+    model_key: str,
+    *,
+    ignore_errors: bool = False,
+) -> dict[tuple[str, str, str, str], tuple[str | None, str | None]]:
+    if hasattr(repository, "get_existing_window_timestamps"):
+        if not ignore_errors:
+            return dict(repository.get_existing_window_timestamps(model_key) or {})
+        try:
+            return dict(repository.get_existing_window_timestamps(model_key) or {})
+        except Exception as error:
+            logger.warning(
+                "Could not read existing window timestamps for %s; treating all windows as new: %s",
+                model_key,
+                error,
+            )
+            return {}
+    if hasattr(repository, "get_existing_window_observations"):
+        if not ignore_errors:
+            observations = dict(repository.get_existing_window_observations(model_key) or {})
+        else:
+            try:
+                observations = dict(repository.get_existing_window_observations(model_key) or {})
+            except Exception as error:
+                logger.warning(
+                    "Could not read existing window observations for %s; "
+                    "treating all windows as new: %s",
+                    model_key,
+                    error,
+                )
+                return {}
+        return {key: (obs, None) for key, obs in observations.items()}
+    keys = _get_existing_window_keys(repository, model_key, ignore_errors=ignore_errors)
+    return {key: (None, None) for key in keys}
+
+
 def _get_existing_window_observations(
     repository: ControlPlaneRepository,
     model_key: str,
     *,
     ignore_errors: bool = False,
 ) -> dict[tuple[str, str, str, str], str | None]:
-    if hasattr(repository, "get_existing_window_observations"):
-        if not ignore_errors:
-            return dict(repository.get_existing_window_observations(model_key) or {})
-        try:
-            return dict(repository.get_existing_window_observations(model_key) or {})
-        except Exception as error:
-            logger.warning(
-                "Could not read existing window observations for %s; "
-                "treating all windows as new: %s",
-                model_key,
-                error,
-            )
-            return {}
-    keys = _get_existing_window_keys(repository, model_key, ignore_errors=ignore_errors)
-    return {key: None for key in keys}
+    return {
+        key: observed_at
+        for key, (observed_at, _) in _get_existing_window_timestamps(
+            repository, model_key, ignore_errors=ignore_errors
+        ).items()
+    }
 
 
 def _has_persisted_fixed_baseline_profiles(
@@ -638,8 +739,9 @@ def _drift_range(
     state: MonitorRuntimeState,
     latest_date: pd.Timestamp,
     *,
-    existing_window_keys: set[tuple[str, str, str, str]] | None = None,
-    existing_window_observations: Mapping[tuple[str, str, str, str], str | None] | None = None,
+    existing_window_keys: set[WindowKey] | None = None,
+    existing_window_observations: Mapping[WindowKey, str | None] | None = None,
+    existing_window_timestamps: Mapping[WindowKey, WindowTimestampEntry] | None = None,
     data_min_date: pd.Timestamp | None = None,
     now: pd.Timestamp | None = None,
     settle_hours: int | None = None,
@@ -657,6 +759,7 @@ def _drift_range(
                 now=effective_now,
                 settle_hours=settle_hours,
                 existing_window_observations=existing_window_observations,
+                existing_window_timestamps=existing_window_timestamps,
             )
             due_metadata = generate_window_metadata(
                 min_date=config.baseline.baseline_start,
@@ -685,6 +788,7 @@ def _drift_range(
             now=effective_now,
             settle_hours=settle_hours,
             existing_window_observations=existing_window_observations,
+            existing_window_timestamps=existing_window_timestamps,
         )
         if data_min_date is not None:
             effective_min = max(_normalize_date(data_min_date), bootstrap_start)
@@ -1758,7 +1862,7 @@ def _execute_target(
     run_id: str | None = None
     published = False
     try:
-        preloaded_window_observations: dict[tuple[str, str, str, str], str | None] | None = None
+        preloaded_window_timestamps: dict[WindowKey, WindowTimestampEntry] | None = None
         stored_state = (
             repository.get_monitor_runtime_state(config.model_key)
             if hasattr(repository, "get_monitor_runtime_state")
@@ -1780,11 +1884,11 @@ def _execute_target(
         if stored_state is not None and not is_uninitialized_lease_row:
             state = stored_state
         else:
-            preloaded_window_observations = _get_existing_window_observations(
+            preloaded_window_timestamps = _get_existing_window_timestamps(
                 repository, config.model_key, ignore_errors=True
             )
             state = _inferred_runtime_state(
-                repository, config, existing_window_keys=set(preloaded_window_observations)
+                repository, config, existing_window_keys=set(preloaded_window_timestamps)
             )
         running_state = _schedule_state_running(state, started_at=started_at)
 
@@ -1887,9 +1991,10 @@ def _execute_target(
 
             latest_date = pd.Timestamp(data_max_date)
             earliest_date = pd.Timestamp(data_min_date) if data_min_date else None
-            existing_window_observations: dict[tuple[str, str, str, str], str | None] | None = None
-            existing_window_keys: set[tuple[str, str, str, str]] | None = None
-            effective_existing_window_keys: set[tuple[str, str, str, str]] | None = None
+            existing_window_timestamps: dict[WindowKey, WindowTimestampEntry] | None = None
+            existing_window_observations: dict[WindowKey, str | None] | None = None
+            existing_window_keys: set[WindowKey] | None = None
+            effective_existing_window_keys: set[WindowKey] | None = None
 
             def _skip_no_due_windows() -> MonitorRefreshResult:
                 assert run_id is not None
@@ -1906,16 +2011,19 @@ def _execute_target(
                 if range_start is None or range_end is None:
                     return _skip_no_due_windows()
             elif target.scope == "drift_quality":
-                existing_window_observations = (
-                    preloaded_window_observations
-                    if preloaded_window_observations is not None
-                    else _get_existing_window_observations(repository, config.model_key)
+                existing_window_timestamps = (
+                    preloaded_window_timestamps
+                    if preloaded_window_timestamps is not None
+                    else _get_existing_window_timestamps(repository, config.model_key)
                 )
-                existing_window_keys = set(existing_window_observations)
+                existing_window_observations = {
+                    key: observed_at for key, (observed_at, _) in existing_window_timestamps.items()
+                }
+                existing_window_keys = set(existing_window_timestamps)
                 effective_existing_window_keys = _settled_existing_window_keys(
                     existing_window_keys,
                     now=now,
-                    existing_window_observations=existing_window_observations,
+                    existing_window_timestamps=existing_window_timestamps,
                 )
                 effective_min_date = data_min_date or (
                     config.baseline.baseline_start if config.baseline.is_fixed else None
@@ -1943,6 +2051,7 @@ def _execute_target(
                     latest_date,
                     existing_window_keys=existing_window_keys,
                     existing_window_observations=existing_window_observations,
+                    existing_window_timestamps=existing_window_timestamps,
                     data_min_date=earliest_date,
                     now=now,
                     has_persisted_baseline_profiles=has_persisted_baseline,
@@ -2279,13 +2388,31 @@ def _execute_target(
                     incident_window_ids=incident_window_ids,
                 )
 
-            observed_window_rows = [
-                {
-                    **row,
-                    "source_observed_at": row.get("source_observed_at") or source_observed_at_text,
-                }
-                for row in derived_result.window_rows
-            ]
+            existing_timestamps_map = existing_window_timestamps or {}
+            observed_window_rows: list[dict[str, object]] = []
+            for row in derived_result.window_rows:
+                window_key = (
+                    str(row.get("baseline_start") or ""),
+                    str(row.get("baseline_end") or ""),
+                    str(row.get("window_start") or ""),
+                    str(row.get("window_end") or ""),
+                )
+                _, existing_created_at = existing_timestamps_map.get(window_key, (None, None))
+                if existing_created_at:
+                    preserved_created_at = (
+                        _earliest_timestamp_text(existing_created_at, source_observed_at_text)
+                        or existing_created_at
+                    )
+                else:
+                    preserved_created_at = source_observed_at_text
+                observed_at = row.get("source_observed_at") or source_observed_at_text
+                observed_window_rows.append(
+                    {
+                        **row,
+                        "created_at": preserved_created_at,
+                        "source_observed_at": observed_at,
+                    }
+                )
             if is_interior_gap_heal or not include_drift_quality:
                 final_incident_rows = []
                 final_incident_history_rows = []

@@ -25,6 +25,7 @@ from model_landscape.analytics.drift import (
 from model_landscape.domain.models import BaselinePolicy, InferenceContract, MonitorConfig
 from model_landscape.services.refresh_engine import (
     _aggregate_numeric_profile_rows,
+    build_daily_feature_profile_rows,
     derive_refresh_result_from_daily_profiles,
 )
 
@@ -610,3 +611,97 @@ def test_parse_numeric_histogram_accepts_absent_key_and_integer_schema_version()
         assert parsed is not None
         assert parsed.schema_version == HISTOGRAM_SCHEMA_VERSION
         assert parsed.total_count == 100.0
+
+
+def test_daily_profile_drift_detects_binary_two_value_and_disjoint_epoch_shifts() -> None:
+    config = MonitorConfig(
+        model_key="binary_drift",
+        display_name="Binary and Epoch Drift",
+        source_table="catalog.schema.inference",
+        contract=InferenceContract(
+            timestamp_col="event_ts",
+            prediction_col="prediction",
+            feature_columns=("binary_5_to_95", "int_1_2_swap", "epoch_seconds"),
+        ),
+        baseline=BaselinePolicy(kind="rolling", n_days=1),
+    )
+    n_rows = 201
+    baseline_df = pd.DataFrame(
+        {
+            "event_ts": pd.date_range("2026-01-01 00:00:00", periods=n_rows, freq="min"),
+            "prediction": np.full(n_rows, 0.25),
+            "binary_5_to_95": [0] * 191 + [1] * 10,
+            "int_1_2_swap": [1] * 181 + [2] * 20,
+            "epoch_seconds": 1_700_000_000.0 + np.linspace(0.0, 8000.0, n_rows),
+        }
+    )
+    current_df = pd.DataFrame(
+        {
+            "event_ts": pd.date_range("2026-01-02 00:00:00", periods=n_rows, freq="min"),
+            "prediction": np.full(n_rows, 0.75),
+            "binary_5_to_95": [0] * 10 + [1] * 191,
+            "int_1_2_swap": [1] * 20 + [2] * 181,
+            "epoch_seconds": 1_700_000_000.0 + np.linspace(8000.0, 16000.0, n_rows),
+        }
+    )
+    inference_df = pd.concat([baseline_df, current_df], ignore_index=True)
+
+    daily_feature_rows = build_daily_feature_profile_rows(
+        config=config,
+        inference_df=inference_df,
+        computed_at="2026-01-03T00:00:00+00:00",
+    )
+
+    # Confirm the two-value features serialize to 1-bin histograms so this test exercises the guard.
+    for feature_name in ("binary_5_to_95", "int_1_2_swap"):
+        feature_histograms = [
+            json.loads(str(row["distribution_json"]))
+            for row in daily_feature_rows
+            if row["feature_name"] == feature_name
+        ]
+        assert len(feature_histograms) == 2
+        assert all(len(payload["counts"]) == 1 for payload in feature_histograms)
+
+    metadata_list = [
+        {
+            "window_id": "binary_drift|rolling|2026-01-01|2026-01-01|2026-01-02|2026-01-02",
+            "baseline_kind": "rolling",
+            "baseline_start": "2026-01-01",
+            "baseline_end": "2026-01-01",
+            "window_start": "2026-01-02",
+            "window_end": "2026-01-02",
+            "window_grain": "daily",
+        }
+    ]
+    result = derive_refresh_result_from_daily_profiles(
+        config=config,
+        metadata_list=metadata_list,
+        daily_quality_profile_rows=[],
+        daily_feature_profile_rows=daily_feature_rows,
+        daily_performance_profile_rows=[],
+        computed_at="2026-01-03T00:00:00+00:00",
+        include_drift_quality=True,
+        include_performance=False,
+    )
+
+    psi_by_feature = {
+        str(row["feature_name"]): float(row["metric_value"])
+        for row in result.drift_rows
+        if row["metric_name"] == "psi"
+    }
+    assert psi_by_feature["binary_5_to_95"] > 4.0
+    assert psi_by_feature["int_1_2_swap"] > 3.0
+    assert psi_by_feature["epoch_seconds"] > 20.0
+
+    assert any(
+        row["feature_name"] == "binary_5_to_95"
+        and row["metric_name"] == "psi"
+        and row["severity"] == "critical"
+        for row in result.incident_rows
+    )
+    assert any(
+        row["feature_name"] == "binary_5_to_95"
+        and row["metric_name"] == "psi"
+        and row["event_type"] == "opened"
+        for row in result.incident_history_rows
+    )

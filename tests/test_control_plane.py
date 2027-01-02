@@ -5976,3 +5976,257 @@ def test_append_refresh_result_respects_explicit_incident_replacement_scope() ->
         "DELETE FROM model_observability.control_plane.incidents" in sql
         for sql, _ in mixed_warehouse.executed_params
     )
+
+
+def test_list_monitor_configs_isolates_corrupt_rows_and_keeps_valid_and_hyphenated_tables(
+    caplog,
+) -> None:
+    base_row = FakeWarehouse().monitor_row
+    valid_row = {**base_row, "model_key": "ok", "source_table": "c.s.good_table"}
+    corrupt_row = {**base_row, "model_key": "corrupt", "source_table": "c.s.bad;x"}
+    hyphen_row = {**base_row, "model_key": "legacy", "source_table": "c.s.my-table"}
+
+    class _MixedConfigWarehouse(FakeWarehouse):
+        def __init__(self, *, empty_filtered: bool = False) -> None:
+            super().__init__()
+            self._empty_filtered = empty_filtered
+
+        def query_params(self, sql: str, params: tuple) -> pd.DataFrame:
+            if "SELECT * FROM" in sql and "monitor_configs" in sql:
+                if self._empty_filtered:
+                    return pd.DataFrame()
+                return pd.DataFrame([valid_row, corrupt_row, hyphen_row])
+            return super().query_params(sql, params)
+
+        def query(self, sql: str, cache: bool = False) -> pd.DataFrame:
+            if "SELECT * FROM" in sql and "monitor_configs" in sql:
+                return pd.DataFrame([valid_row, corrupt_row, hyphen_row])
+            return super().query(sql, cache=cache)
+
+    primary_repo = ControlPlaneRepository(
+        warehouse=_MixedConfigWarehouse(empty_filtered=False),
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    with caplog.at_level("WARNING", logger="model_landscape.services.control_plane"):
+        primary_configs = primary_repo.list_monitor_configs(status="active")
+
+    assert [config.model_key for config in primary_configs] == ["ok", "legacy"]
+    assert primary_configs[1].source_table == "c.s.my-table"
+    assert any(
+        "Skipping invalid monitor_configs row" in message and "corrupt" in message
+        for message in caplog.messages
+    )
+
+    caplog.clear()
+    fallback_repo = ControlPlaneRepository(
+        warehouse=_MixedConfigWarehouse(empty_filtered=True),
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+    with caplog.at_level("WARNING", logger="model_landscape.services.control_plane"):
+        fallback_configs = fallback_repo.list_monitor_configs(status="active")
+
+    assert [config.model_key for config in fallback_configs] == ["ok", "legacy"]
+    assert any(
+        "Skipping invalid monitor_configs row" in message and "corrupt" in message
+        for message in caplog.messages
+    )
+
+
+def test_get_existing_window_timestamps_aggregates_latest_observed_and_earliest_created() -> None:
+    warehouse = FakeWarehouse()
+    warehouse.comparison_window_rows = [
+        {
+            "baseline_start": "2026-01-01",
+            "baseline_end": "2026-01-02",
+            "window_start": "2026-01-03",
+            "window_end": "2026-01-04",
+            "source_observed_at": "2026-01-06T06:00:00+00:00",
+            "created_at": "2026-01-06T06:00:00+00:00",
+        },
+        {
+            "baseline_start": "2026-01-01",
+            "baseline_end": "2026-01-02",
+            "window_start": "2026-01-03",
+            "window_end": "2026-01-04",
+            "source_observed_at": "2026-01-07T06:00:00+00:00",
+            "created_at": "2026-01-06T02:00:00+00:00",
+        },
+        {
+            "baseline_start": "2026-01-02",
+            "baseline_end": "2026-01-03",
+            "window_start": "2026-01-04",
+            "window_end": "2026-01-05",
+            "source_observed_at": None,
+            "created_at": "2026-01-07T04:00:00+00:00",
+        },
+    ]
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+
+    timestamps = repository.get_existing_window_timestamps("payments_risk_v1")
+    key_1 = ("2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04")
+    key_2 = ("2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05")
+    assert timestamps == {
+        key_1: ("2026-01-07T06:00:00+00:00", "2026-01-06T02:00:00+00:00"),
+        key_2: ("2026-01-07T04:00:00+00:00", "2026-01-07T04:00:00+00:00"),
+    }
+    assert repository.get_existing_window_observations("payments_risk_v1") == {
+        key_1: "2026-01-07T06:00:00+00:00",
+        key_2: "2026-01-07T04:00:00+00:00",
+    }
+
+
+def test_append_refresh_result_preserves_earliest_window_created_at_across_rescores() -> None:
+    warehouse = FakeWarehouse()
+    warehouse.comparison_window_rows = [
+        {
+            "window_id": "w-existing-by-id",
+            "baseline_start": "2026-01-01",
+            "baseline_end": "2026-01-02",
+            "window_start": "2026-01-03",
+            "window_end": "2026-01-04",
+            "created_at": "2026-01-06T02:00:00+00:00",
+        },
+        {
+            "window_id": "",
+            "baseline_start": "2026-01-02",
+            "baseline_end": "2026-01-03",
+            "window_start": "2026-01-04",
+            "window_end": "2026-01-05",
+            "created_at": "2026-01-07T03:00:00+00:00",
+        },
+    ]
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+
+    repository.append_refresh_result(
+        "payments_risk_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-existing-by-id",
+                    "model_key": "payments_risk_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-03",
+                    "window_end": "2026-01-04",
+                    "baseline_start": "2026-01-01",
+                    "baseline_end": "2026-01-02",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-06T18:00:00+00:00",
+                    "source_observed_at": "2026-01-06T18:00:00+00:00",
+                },
+                {
+                    "window_id": "w-existing-by-key",
+                    "model_key": "payments_risk_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-04",
+                    "window_end": "2026-01-05",
+                    "baseline_start": "2026-01-02",
+                    "baseline_end": "2026-01-03",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-07T18:00:00+00:00",
+                    "source_observed_at": "2026-01-07T18:00:00+00:00",
+                },
+                {
+                    "window_id": "w-brand-new",
+                    "model_key": "payments_risk_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-05",
+                    "window_end": "2026-01-06",
+                    "baseline_start": "2026-01-03",
+                    "baseline_end": "2026-01-04",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-08T06:00:00+00:00",
+                    "source_observed_at": "2026-01-08T06:00:00+00:00",
+                },
+            ],
+        ),
+        source_run_id="run-rescore",
+    )
+
+    inserted_rows = next(
+        rows
+        for sql, rows in warehouse.batch_calls
+        if "INSERT INTO model_observability.control_plane.comparison_windows" in sql
+    )
+    by_window_id = {row[0]: row for row in inserted_rows}
+    # Index 8 is created_at, index 9 is source_observed_at.
+    assert by_window_id["w-existing-by-id"][8] == "2026-01-06T02:00:00+00:00"
+    assert by_window_id["w-existing-by-id"][9] == "2026-01-06T18:00:00+00:00"
+    assert by_window_id["w-existing-by-key"][8] == "2026-01-07T03:00:00+00:00"
+    assert by_window_id["w-existing-by-key"][9] == "2026-01-07T18:00:00+00:00"
+    assert by_window_id["w-brand-new"][8] == "2026-01-08T06:00:00+00:00"
+    assert by_window_id["w-brand-new"][9] == "2026-01-08T06:00:00+00:00"
+
+
+def test_insert_window_rows_sanitizes_blank_and_na_timestamps() -> None:
+    warehouse = FakeWarehouse()
+    repository = ControlPlaneRepository(
+        warehouse=warehouse,
+        table_names=TableNames("model_observability", "control_plane"),
+    )
+
+    repository._insert_window_rows(
+        [
+            {
+                "window_id": "w-blank",
+                "model_key": "payments_risk_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-03",
+                "window_end": "2026-01-04",
+                "baseline_start": "2026-01-01",
+                "baseline_end": "2026-01-02",
+                "baseline_kind": "rolling",
+                "created_at": "   ",
+                "source_observed_at": "   ",
+            },
+            {
+                "window_id": "w-nat",
+                "model_key": "payments_risk_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-04",
+                "window_end": "2026-01-05",
+                "baseline_start": "2026-01-02",
+                "baseline_end": "2026-01-03",
+                "baseline_kind": "rolling",
+                "created_at": pd.NaT,
+                "source_observed_at": pd.NaT,
+            },
+            {
+                "window_id": "w-na",
+                "model_key": "payments_risk_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-05",
+                "window_end": "2026-01-06",
+                "baseline_start": "2026-01-03",
+                "baseline_end": "2026-01-04",
+                "baseline_kind": "rolling",
+                "created_at": pd.NA,
+                "source_observed_at": pd.NA,
+            },
+        ],
+        source_run_id="run-sanitize",
+    )
+
+    inserted_rows = next(
+        rows
+        for sql, rows in warehouse.batch_calls
+        if "INSERT INTO model_observability.control_plane.comparison_windows" in sql
+    )
+    by_window_id = {row[0]: row for row in inserted_rows}
+    for window_id in ("w-blank", "w-nat", "w-na"):
+        created_at = by_window_id[window_id][8]
+        source_observed_at = by_window_id[window_id][9]
+        assert isinstance(created_at, str)
+        assert created_at.strip() != ""
+        assert created_at not in {"NaT", "<NA>"}
+        assert not pd.isna(pd.to_datetime(created_at, errors="coerce", utc=True))
+        assert source_observed_at is None

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -16,9 +16,16 @@ from model_landscape.domain.models import (
     RefreshResult,
 )
 from model_landscape.services import refresh_runner as refresh_runner_module
+from model_landscape.services.incident_triage import (
+    ACTION_ACKNOWLEDGE,
+    build_triage_state,
+    incident_key,
+)
 from model_landscape.services.refresh_runner import (
+    _bootstrap_cohort_created_timestamp,
     _drift_range,
     _has_persisted_fixed_baseline_profiles,
+    _is_window_settled,
     run_refresh_cycle,
 )
 
@@ -204,12 +211,12 @@ class _SimulationRepository:
         self.frame_load_calls.append((start_date, end_date))
         return self._source_frame(start_date=start_date, end_date=end_date)
 
-    def get_existing_window_observations(
+    def get_existing_window_timestamps(
         self, model_key: str
-    ) -> dict[tuple[str, str, str, str], str | None]:
+    ) -> dict[tuple[str, str, str, str], tuple[str | None, str | None]]:
         assert model_key == self.config.model_key
         self.existing_window_key_calls += 1
-        observations: dict[tuple[str, str, str, str], str | None] = {}
+        timestamps: dict[tuple[str, str, str, str], tuple[str | None, str | None]] = {}
         for row in self.window_rows.values():
             key = (
                 str(row["baseline_start"]),
@@ -217,13 +224,18 @@ class _SimulationRepository:
                 str(row["window_start"]),
                 str(row["window_end"]),
             )
-            observed = (
-                str(row.get("source_observed_at") or "").strip()
-                or str(row.get("created_at") or "").strip()
-                or None
-            )
-            observations[key] = observed
-        return observations
+            created = str(row.get("created_at") or "").strip() or None
+            observed = str(row.get("source_observed_at") or "").strip() or created or None
+            timestamps[key] = (observed, created)
+        return timestamps
+
+    def get_existing_window_observations(
+        self, model_key: str
+    ) -> dict[tuple[str, str, str, str], str | None]:
+        return {
+            key: observed
+            for key, (observed, _) in self.get_existing_window_timestamps(model_key).items()
+        }
 
     def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
         assert model_key == self.config.model_key
@@ -327,7 +339,17 @@ class _SimulationRepository:
             default="",
         )
         for row in result.window_rows:
-            self.window_rows[str(row["window_id"])] = dict(row)
+            window_id = str(row["window_id"])
+            payload = dict(row)
+            if not replace_all and window_id in self.window_rows:
+                existing_created = str(self.window_rows[window_id].get("created_at") or "").strip()
+                incoming_created = str(payload.get("created_at") or "").strip()
+                if existing_created and (
+                    not incoming_created
+                    or pd.Timestamp(existing_created) < pd.Timestamp(incoming_created)
+                ):
+                    payload["created_at"] = existing_created
+            self.window_rows[window_id] = payload
         for row in result.drift_rows:
             key = (
                 str(row["baseline_start"]),
@@ -440,6 +462,7 @@ def _rolling_config(
     model_key: str = "sim_model",
     n_days: int = 2,
     max_comparison_days: int = 90,
+    drift_cadence_preset: str = "hourly",
 ) -> MonitorConfig:
     return MonitorConfig(
         model_key=model_key,
@@ -456,7 +479,7 @@ def _rolling_config(
             n_days=n_days,
             max_comparison_days=max_comparison_days,
         ),
-        drift_cadence_preset="hourly",
+        drift_cadence_preset=drift_cadence_preset,
         performance_cadence_preset="disabled",
     )
 
@@ -1392,3 +1415,357 @@ def test_mixed_interior_gap_and_provisional_false_alarm_still_clears_incident(
     assert "2026-01-06" in repo.persisted_window_ends()
     assert repo.incident_rows == []
     assert repo.incident_history_rows == []
+
+
+def test_is_window_settled_applies_arrival_window_only_to_recent_late_windows() -> None:
+    # Recent late-arriving window (3 days old) waits settle_hours past first_created_at.
+    assert (
+        _is_window_settled(
+            "2026-01-10",
+            observed_at="2026-01-13T06:00:00+00:00",
+            first_created_at="2026-01-13T06:00:00+00:00",
+            now=pd.Timestamp("2026-01-13T18:00:00Z"),
+            settle_hours=24,
+        )
+        is False
+    )
+    assert (
+        _is_window_settled(
+            "2026-01-10",
+            observed_at="2026-01-13T18:00:00+00:00",
+            first_created_at="2026-01-13T06:00:00+00:00",
+            now=pd.Timestamp("2026-01-14T06:00:00Z"),
+            settle_hours=24,
+        )
+        is False
+    )
+    assert (
+        _is_window_settled(
+            "2026-01-10",
+            observed_at="2026-01-14T06:00:00+00:00",
+            first_created_at="2026-01-13T06:00:00+00:00",
+            now=pd.Timestamp("2026-01-14T06:00:00Z"),
+            settle_hours=24,
+        )
+        is True
+    )
+    # Without observed_at, a late recent window stays unsettled until rescored past boundary.
+    assert (
+        _is_window_settled(
+            "2026-01-10",
+            observed_at=None,
+            first_created_at="2026-01-13T06:00:00+00:00",
+            now=pd.Timestamp("2026-01-14T12:00:00Z"),
+            settle_hours=24,
+        )
+        is False
+    )
+    # Older historical window (> 7 days arrival lag) settles on event_boundary without waiting 24h.
+    assert (
+        _is_window_settled(
+            "2026-01-01",
+            observed_at="2026-01-13T06:00:00+00:00",
+            first_created_at="2026-01-13T06:00:00+00:00",
+            now=pd.Timestamp("2026-01-13T12:00:00Z"),
+            settle_hours=24,
+        )
+        is True
+    )
+    # A lag=7d late arrival crossing midnight retains its full arrival-time settle window.
+    assert (
+        _is_window_settled(
+            "2026-01-10",
+            observed_at="2026-01-17T18:00:00+00:00",
+            first_created_at="2026-01-17T18:00:00+00:00",
+            now=pd.Timestamp("2026-01-18T06:00:00Z"),
+            settle_hours=24,
+        )
+        is False
+    )
+    # A lag=2d late arrival remains unsettled after a 6-day outage until re-scored past boundary.
+    assert (
+        _is_window_settled(
+            "2026-01-11",
+            observed_at="2026-01-13T06:00:00+00:00",
+            first_created_at="2026-01-13T06:00:00+00:00",
+            now=pd.Timestamp("2026-01-19T12:00:00Z"),
+            settle_hours=24,
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize("n_days", [1, 7])
+@pytest.mark.parametrize("lag_days", [1, 2, 3])
+def test_late_multi_batch_arrival_settles_with_zero_partial_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    n_days: int,
+    lag_days: int,
+) -> None:
+    bootstrap_day = date(2026, 1, 24) + timedelta(days=lag_days)
+    clock = _SimulatedClock(f"{bootstrap_day.isoformat()}T18:00:00Z")
+    monkeypatch.setattr(refresh_runner_module, "_utc_now", clock.now)
+
+    repo = _SimulationRepository(_rolling_config(n_days=n_days, drift_cadence_preset="6h"))
+    for offset in range(24):
+        day_iso = (date(2026, 1, 1) + timedelta(days=offset)).isoformat()
+        repo.add_day_rows(day_iso, count=100, base_value=10.0)
+
+    bootstrap = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+    assert bootstrap.models == 1
+
+    bootstrap_observed_by_end = {
+        str(row["window_end"]): str(row["source_observed_at"]) for row in repo.window_rows.values()
+    }
+    historical_old_ends = sorted(
+        window_end for window_end in bootstrap_observed_by_end if window_end <= "2026-01-16"
+    )
+    assert historical_old_ends
+
+    new_event_days = {date(2026, 1, 25) + timedelta(days=offset) for offset in range(4)}
+    sim_start = date(2026, 1, 25) + timedelta(days=lag_days)
+    sim_end = date(2026, 1, 28) + timedelta(days=lag_days + 2)
+    expected_first_created: dict[str, str] = {}
+    last_batch = bootstrap
+
+    for offset in range((sim_end - sim_start).days + 1):
+        arrival_day = sim_start + timedelta(days=offset)
+        event_day = arrival_day - timedelta(days=lag_days)
+
+        clock.set(f"{arrival_day.isoformat()}T00:00:00Z")
+        last_batch = run_refresh_cycle(repo, scope="drift_quality")  # type: ignore[arg-type]
+
+        if event_day in new_event_days:
+            repo.add_day_rows(event_day.isoformat(), count=50, base_value=10.0, start_hour=2)
+
+        clock.set(f"{arrival_day.isoformat()}T06:00:00Z")
+        last_batch = run_refresh_cycle(repo, scope="drift_quality")  # type: ignore[arg-type]
+        if event_day in new_event_days:
+            first_created = f"{arrival_day.isoformat()}T06:00:00+00:00"
+            expected_first_created[event_day.isoformat()] = first_created
+            assert last_batch.models == 1
+
+        clock.set(f"{arrival_day.isoformat()}T12:00:00Z")
+        last_batch = run_refresh_cycle(repo, scope="drift_quality")  # type: ignore[arg-type]
+
+        if event_day in new_event_days:
+            repo.add_day_rows(event_day.isoformat(), count=50, base_value=80.0, start_hour=14)
+
+        clock.set(f"{arrival_day.isoformat()}T18:00:00Z")
+        last_batch = run_refresh_cycle(repo, scope="drift_quality")  # type: ignore[arg-type]
+        if event_day in new_event_days:
+            assert last_batch.models == 1
+            assert repo.daily_quality_rows[event_day.isoformat()]["row_count"] == 100
+
+    # All newly arrived days settle with both batches reflected (zero partial windows).
+    partial_windows = [
+        day.isoformat()
+        for day in sorted(new_event_days)
+        if repo.psi_row_for_window_end(day.isoformat())["cur_count"] != n_days * 100
+    ]
+    assert partial_windows == []
+
+    for day in sorted(new_event_days):
+        day_iso = day.isoformat()
+        assert repo.daily_quality_rows[day_iso]["row_count"] == 100
+        psi_row = repo.psi_row_for_window_end(day_iso)
+        assert psi_row["cur_count"] == n_days * 100
+        assert float(psi_row["cur_mean"]) > 18.0
+        window_row = next(
+            row for row in repo.window_rows.values() if str(row["window_end"]) == day_iso
+        )
+        assert window_row["created_at"] == expected_first_created[day_iso]
+        created_ts = pd.Timestamp(str(window_row["created_at"]))
+        observed_ts = pd.Timestamp(str(window_row["source_observed_at"]))
+        assert observed_ts > created_ts
+        if lag_days >= 2:
+            assert observed_ts >= created_ts + timedelta(hours=24)
+
+    assert float(repo.psi_row_for_window_end("2026-01-25")["metric_value"]) > 0.02
+
+    # Historical bootstrap windows (> 7 days old) are never re-scored.
+    for window_end in historical_old_ends:
+        window_row = next(
+            row for row in repo.window_rows.values() if str(row["window_end"]) == window_end
+        )
+        assert str(window_row["source_observed_at"]) == bootstrap_observed_by_end[window_end]
+
+    # Once all late windows settle, trailing unchanged ticks skip cleanly.
+    assert last_batch.models == 0
+    assert last_batch.results[0].status == "skipped"
+
+
+def test_gap_healing_with_trailing_due_windows_preserves_operator_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _SimulatedClock("2026-01-12T12:00:00Z")
+    monkeypatch.setattr(refresh_runner_module, "_utc_now", clock.now)
+
+    repo = _SimulationRepository(_rolling_config(n_days=2, max_comparison_days=30))
+    for day in range(1, 9):
+        repo.add_day_rows(f"2026-01-{day:02d}", count=40, base_value=10.0)
+    for day in (9, 10):
+        repo.add_day_rows(f"2026-01-{day:02d}", count=40, base_value=80.0)
+
+    bootstrap = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+    assert bootstrap.models == 1
+
+    def _psi_history() -> list[dict[str, object]]:
+        return [
+            row
+            for row in sorted(
+                repo.incident_history_rows,
+                key=lambda item: (str(item["window_end"]), str(item["observed_at"])),
+            )
+            if str(row["metric_name"]) == "psi"
+        ]
+
+    def _open_episodes() -> dict[tuple[str, str, str], str]:
+        opened_by_key: dict[tuple[str, str, str], str] = {}
+        for row in repo.incident_history_rows:
+            if str(row.get("event_type")) == "opened":
+                key = incident_key(row)
+                window_end = str(row.get("window_end") or "")[:10]
+                if key not in opened_by_key or window_end > opened_by_key[key]:
+                    opened_by_key[key] = window_end
+        return {
+            incident_key(row): opened_by_key.get(
+                incident_key(row), str(row.get("window_end") or "")[:10]
+            )
+            for row in repo.incident_rows
+            if str(row.get("status") or "open") == "open"
+        }
+
+    psi_key = (repo.config.model_key, "amount", "psi")
+    assert [(str(r["window_end"]), str(r["event_type"])) for r in _psi_history()] == [
+        ("2026-01-09", "opened"),
+        ("2026-01-10", "ongoing"),
+    ]
+    assert _open_episodes()[psi_key] == "2026-01-09"
+
+    actions = [
+        {
+            "action_id": "ack-1",
+            "model_key": repo.config.model_key,
+            "feature_name": "amount",
+            "metric_name": "psi",
+            "episode_window_end": "2026-01-09",
+            "action": ACTION_ACKNOWLEDGE,
+            "actor": "oncall@example.com",
+            "assignee": "",
+            "note": "",
+            "created_at": "2026-01-12T13:00:00+00:00",
+        }
+    ]
+    triage_before = build_triage_state(actions, _open_episodes())
+    assert triage_before[psi_key].acknowledged is True
+    assert triage_before[psi_key].acknowledged_by == "oncall@example.com"
+
+    # Delete an older interior window (before drift opened) while trailing drifting windows are due.
+    gap_window_id = next(
+        window_id
+        for window_id, row in repo.window_rows.items()
+        if str(row["window_end"]) == "2026-01-06"
+    )
+    del repo.window_rows[gap_window_id]
+    repo.add_day_rows("2026-01-11", count=40, base_value=80.0)
+    repo.add_day_rows("2026-01-12", count=40, base_value=150.0)
+
+    clock.set("2026-01-14T12:00:00Z")
+    _force_drift_due(repo, clock)
+    healed = run_refresh_cycle(repo, scope="drift_quality")  # type: ignore[arg-type]
+
+    assert healed.models == 1
+    assert "2026-01-06" in repo.persisted_window_ends()
+
+    psi_events = _psi_history()
+    opened_events = [row for row in psi_events if str(row["event_type"]) == "opened"]
+    assert len(opened_events) == 1
+    assert str(opened_events[0]["window_end"]) == "2026-01-09"
+    assert [(str(r["window_end"]), str(r["event_type"])) for r in psi_events] == [
+        ("2026-01-09", "opened"),
+        ("2026-01-10", "ongoing"),
+        ("2026-01-11", "ongoing"),
+        ("2026-01-12", "ongoing"),
+    ]
+
+    triage_after = build_triage_state(actions, _open_episodes())
+    assert triage_after[psi_key].acknowledged is True
+    assert triage_after[psi_key].acknowledged_by == "oncall@example.com"
+
+
+def test_late_arrival_batch_1_survives_six_day_outage_and_captures_batch_2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _SimulatedClock("2026-01-12T18:00:00Z")
+    monkeypatch.setattr(refresh_runner_module, "_utc_now", clock.now)
+
+    repo = _SimulationRepository(_rolling_config(n_days=2, drift_cadence_preset="6h"))
+    for day in range(1, 11):
+        repo.add_day_rows(f"2026-01-{day:02d}", count=100, base_value=10.0)
+
+    bootstrap = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+    assert bootstrap.models == 1
+
+    # Batch 1 for 2026-01-11 arrives at lag=2 days and is scored on the 06:00 UTC tick.
+    repo.add_day_rows("2026-01-11", count=50, base_value=10.0, start_hour=2)
+    clock.set("2026-01-13T06:00:00Z")
+    first_pass = run_refresh_cycle(repo, scope="drift_quality")  # type: ignore[arg-type]
+    assert first_pass.models == 1
+    assert repo.daily_quality_rows["2026-01-11"]["row_count"] == 50
+    assert repo.psi_row_for_window_end("2026-01-11")["cur_count"] == 150
+
+    # Batch 2 arrives later the same day, followed by a 6-day scheduler outage.
+    repo.add_day_rows("2026-01-11", count=50, base_value=80.0, start_hour=14)
+    clock.set("2026-01-19T12:00:00Z")
+    post_outage = run_refresh_cycle(repo, scope="drift_quality")  # type: ignore[arg-type]
+    assert post_outage.models == 1
+    assert repo.daily_quality_rows["2026-01-11"]["row_count"] == 100
+    psi_row = repo.psi_row_for_window_end("2026-01-11")
+    assert psi_row["cur_count"] == 200
+    assert float(psi_row["cur_mean"]) > 25.0
+
+    window_row = next(
+        row for row in repo.window_rows.values() if str(row["window_end"]) == "2026-01-11"
+    )
+    assert window_row["created_at"] == "2026-01-13T06:00:00+00:00"
+    assert window_row["source_observed_at"] == "2026-01-19T12:00:00+00:00"
+
+    # Subsequent tick skips cleanly once the post-arrival settling pass has completed.
+    clock.set("2026-01-19T18:00:00Z")
+    after_settle = run_refresh_cycle(repo, scope="drift_quality")  # type: ignore[arg-type]
+    assert after_settle.models == 0
+    assert after_settle.results[0].status == "skipped"
+
+
+def test_same_second_rescore_preserves_microsecond_created_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _SimulatedClock("2026-01-06T12:00:00.400000Z")
+    monkeypatch.setattr(refresh_runner_module, "_utc_now", clock.now)
+
+    repo = _SimulationRepository(_rolling_config(n_days=2))
+    for day in range(1, 7):
+        repo.add_day_rows(f"2026-01-{day:02d}", count=40, base_value=10.0)
+
+    bootstrap = run_refresh_cycle(repo, scope="bootstrap")  # type: ignore[arg-type]
+    assert bootstrap.models == 1
+    expected_created = "2026-01-06T12:00:00.400000+00:00"
+    assert all(row["created_at"] == expected_created for row in repo.window_rows.values())
+
+    # Re-score unsettled trailing windows within the same wall-clock second.
+    repo.add_day_rows("2026-01-06", count=20, base_value=20.0, start_hour=12)
+    clock.set("2026-01-06T12:00:00.800000Z")
+    _force_drift_due(repo, clock)
+    rescore = run_refresh_cycle(repo, scope="drift_quality")  # type: ignore[arg-type]
+    assert rescore.models == 1
+
+    by_end = {str(row["window_end"]): row for row in repo.window_rows.values()}
+    assert by_end["2026-01-04"]["created_at"] == expected_created
+    assert by_end["2026-01-05"]["created_at"] == expected_created
+    assert by_end["2026-01-06"]["created_at"] == expected_created
+    assert by_end["2026-01-04"]["source_observed_at"] == expected_created
+    assert by_end["2026-01-05"]["source_observed_at"] == "2026-01-06T12:00:00.800000+00:00"
+    assert by_end["2026-01-06"]["source_observed_at"] == "2026-01-06T12:00:00.800000+00:00"
+    timestamps = repo.get_existing_window_timestamps(repo.config.model_key)
+    assert _bootstrap_cohort_created_timestamp(timestamps) == pd.Timestamp(expected_created)

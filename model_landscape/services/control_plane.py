@@ -139,6 +139,65 @@ def _parse_utc_timestamp(value: Any) -> pd.Timestamp | None:
     return pd.Timestamp(parsed)
 
 
+def _pick_latest_timestamp(existing: str | None, candidate: str | None) -> str | None:
+    if candidate is None:
+        return existing
+    if existing is None:
+        return candidate
+    existing_ts = _parse_utc_timestamp(existing)
+    candidate_ts = _parse_utc_timestamp(candidate)
+    if existing_ts is None:
+        return candidate if candidate_ts is not None else existing
+    if candidate_ts is None:
+        return existing
+    return candidate if candidate_ts > existing_ts else existing
+
+
+def _pick_earliest_timestamp(existing: str | None, candidate: str | None) -> str | None:
+    if candidate is None:
+        return existing
+    if existing is None:
+        return candidate
+    existing_ts = _parse_utc_timestamp(existing)
+    candidate_ts = _parse_utc_timestamp(candidate)
+    if existing_ts is None:
+        return candidate if candidate_ts is not None else existing
+    if candidate_ts is None:
+        return existing
+    return candidate if candidate_ts < existing_ts else existing
+
+
+def _preserve_window_created_at_rows(
+    rows: list[dict[str, Any]],
+    *,
+    existing_by_id: dict[str, str],
+    existing_by_key: dict[tuple[str, str, str, str], str],
+) -> list[dict[str, Any]]:
+    if not rows or (not existing_by_id and not existing_by_key):
+        return [dict(row) for row in rows]
+    preserved_rows: list[dict[str, Any]] = []
+    for row in rows:
+        payload = dict(row)
+        window_id = _as_text(payload.get("window_id")).strip()
+        window_key = (
+            _as_text(payload.get("baseline_start")),
+            _as_text(payload.get("baseline_end")),
+            _as_text(payload.get("window_start")),
+            _as_text(payload.get("window_end")),
+        )
+        persisted_created = _pick_earliest_timestamp(
+            existing_by_id.get(window_id) if window_id else None,
+            existing_by_key.get(window_key),
+        )
+        if persisted_created is not None:
+            incoming_created = _as_text(payload.get("created_at")).strip() or None
+            earliest = _pick_earliest_timestamp(incoming_created, persisted_created)
+            if earliest is not None:
+                payload["created_at"] = earliest
+        preserved_rows.append(payload)
+    return preserved_rows
+
+
 def _normalize_refresh_run_row(row: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(row)
     for column in _REFRESH_RUN_TIMING_COLUMNS:
@@ -1186,6 +1245,19 @@ class ControlPlaneRepository:
         )
         self._sync_read_model()
 
+    def _configs_from_frame(self, frame: pd.DataFrame) -> list[MonitorConfig]:
+        configs: list[MonitorConfig] = []
+        for _, row in frame.iterrows():
+            try:
+                configs.append(self._row_to_monitor_config(row))
+            except (ValueError, TypeError) as error:
+                logger.warning(
+                    "Skipping invalid monitor_configs row for model_key=%r: %s",
+                    _as_text(row.get("model_key")),
+                    error,
+                )
+        return configs
+
     def list_monitor_configs(
         self, status: str | list[str] | tuple[str, ...] | None = "active"
     ) -> list[MonitorConfig]:
@@ -1197,18 +1269,16 @@ class ControlPlaneRepository:
             frame = self._warehouse.query_params(query, params)
         else:
             frame = self._warehouse.query(query)
-        configs = [self._row_to_monitor_config(row) for _, row in frame.iterrows()]
+        configs = self._configs_from_frame(frame)
         requested_statuses = _normalized_status_values(status)
-        if configs or not requested_statuses:
+        if configs or not frame.empty or not requested_statuses:
             return configs
 
         fallback_query = (
             f"SELECT * FROM {self._table_names.monitor_configs} ORDER BY updated_at DESC"
         )
         fallback_frame = self._warehouse.query(fallback_query)
-        fallback_configs = [
-            self._row_to_monitor_config(row) for _, row in fallback_frame.iterrows()
-        ]
+        fallback_configs = self._configs_from_frame(fallback_frame)
         if not fallback_configs:
             return []
 
@@ -2654,9 +2724,9 @@ class ControlPlaneRepository:
             return None
         return _as_text(frame.iloc[0].get("watermark")) or None
 
-    def get_existing_window_observations(
+    def get_existing_window_timestamps(
         self, model_key: str
-    ) -> dict[tuple[str, str, str, str], str | None]:
+    ) -> dict[tuple[str, str, str, str], tuple[str | None, str | None]]:
         generation_id = self.get_latest_published_generation_id(model_key)
         if not generation_id:
             return {}
@@ -2721,7 +2791,7 @@ class ControlPlaneRepository:
             )
         if frame.empty:
             return {}
-        observations: dict[tuple[str, str, str, str], str | None] = {}
+        timestamps: dict[tuple[str, str, str, str], tuple[str | None, str | None]] = {}
         for _, row in frame.iterrows():
             key = (
                 _as_text(row.get("baseline_start")),
@@ -2729,19 +2799,84 @@ class ControlPlaneRepository:
                 _as_text(row.get("window_start")),
                 _as_text(row.get("window_end")),
             )
-            observed_text = (
-                _as_text(row.get("source_observed_at")).strip()
-                or _as_text(row.get("created_at")).strip()
-                or None
+            created_text = _as_text(row.get("created_at")).strip() or None
+            observed_text = _as_text(row.get("source_observed_at")).strip() or created_text or None
+            prev_observed, prev_created = timestamps.get(key, (None, None))
+            timestamps[key] = (
+                _pick_latest_timestamp(prev_observed, observed_text),
+                _pick_earliest_timestamp(prev_created, created_text),
             )
-            if key not in observations:
-                observations[key] = observed_text
-            elif observed_text is not None:
-                previous_ts = _parse_utc_timestamp(observations[key])
-                current_ts = _parse_utc_timestamp(observed_text)
-                if previous_ts is None or (current_ts is not None and current_ts > previous_ts):
-                    observations[key] = observed_text
-        return observations
+        return timestamps
+
+    def get_existing_window_observations(
+        self, model_key: str
+    ) -> dict[tuple[str, str, str, str], str | None]:
+        return {
+            key: observed_at
+            for key, (observed_at, _) in self.get_existing_window_timestamps(model_key).items()
+        }
+
+    def _load_existing_window_created_at(
+        self,
+        model_key: str,
+        generation_ids: list[str],
+    ) -> tuple[dict[str, str], dict[tuple[str, str, str, str], str]]:
+        filters = ["model_key = %s"]
+        params: list[object] = [model_key]
+        if generation_ids:
+            placeholders = ", ".join(["%s"] * len(generation_ids))
+            filters.append(f"source_run_id IN ({placeholders})")
+            params.extend(generation_ids)
+        try:
+            frame = self._warehouse.query_params(
+                f"""
+                SELECT
+                    window_id,
+                    CAST(baseline_start AS STRING) AS baseline_start,
+                    CAST(baseline_end AS STRING) AS baseline_end,
+                    CAST(window_start AS STRING) AS window_start,
+                    CAST(window_end AS STRING) AS window_end,
+                    CAST(created_at AS STRING) AS created_at
+                FROM {self._table_names.comparison_windows}
+                WHERE {" AND ".join(filters)}
+                """,
+                tuple(params),
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not read existing comparison_windows created_at for %s; "
+                "using incoming window timestamps: %s",
+                model_key,
+                error,
+            )
+            return {}, {}
+        if frame.empty:
+            return {}, {}
+        by_id: dict[str, str] = {}
+        by_key: dict[tuple[str, str, str, str], str] = {}
+        for _, row in frame.iterrows():
+            row_model_key = _as_text(row.get("model_key")).strip()
+            if row_model_key and row_model_key != model_key:
+                continue
+            created_text = _as_text(row.get("created_at")).strip()
+            if not created_text:
+                continue
+            window_id = _as_text(row.get("window_id")).strip()
+            if window_id:
+                picked = _pick_earliest_timestamp(by_id.get(window_id), created_text)
+                if picked is not None:
+                    by_id[window_id] = picked
+            key = (
+                _as_text(row.get("baseline_start")),
+                _as_text(row.get("baseline_end")),
+                _as_text(row.get("window_start")),
+                _as_text(row.get("window_end")),
+            )
+            if all(key):
+                picked_key = _pick_earliest_timestamp(by_key.get(key), created_text)
+                if picked_key is not None:
+                    by_key[key] = picked_key
+        return by_id, by_key
 
     def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
         return set(self.get_existing_window_observations(model_key).keys())
@@ -3862,6 +3997,22 @@ class ControlPlaneRepository:
                 (model_key, generation_id, window_start, window_end),
             )
 
+        window_rows_to_insert = list(result.window_rows)
+        if window_rows_to_insert:
+            lookup_generation_ids = [
+                gen_id
+                for gen_id in dict.fromkeys((previous_generation_id, generation_id))
+                if gen_id
+            ]
+            existing_by_id, existing_by_key = self._load_existing_window_created_at(
+                model_key, lookup_generation_ids
+            )
+            window_rows_to_insert = _preserve_window_created_at_rows(
+                window_rows_to_insert,
+                existing_by_id=existing_by_id,
+                existing_by_key=existing_by_key,
+            )
+
         for window_id in window_ids:
             self._warehouse.execute_params(
                 f"DELETE FROM {self._table_names.comparison_windows} WHERE model_key = %s AND source_run_id = %s AND window_id = %s",
@@ -3939,7 +4090,7 @@ class ControlPlaneRepository:
                 (model_key, generation_id),
             )
 
-        self._insert_window_rows(result.window_rows, source_run_id=generation_id)
+        self._insert_window_rows(window_rows_to_insert, source_run_id=generation_id)
         self._insert_drift_rows(result.drift_rows, source_run_id=generation_id)
         self._insert_quality_history_rows(result.quality_history_rows, source_run_id=generation_id)
         self._insert_daily_quality_profile_rows(
@@ -4039,6 +4190,7 @@ class ControlPlaneRepository:
         )
 
     def _insert_window_rows(self, rows: list[dict], *, source_run_id: str | None = None) -> None:
+        default_created_at = pd.Timestamp.now(tz=UTC).isoformat(timespec="seconds")
         payload = [
             (
                 row["window_id"],
@@ -4049,8 +4201,8 @@ class ControlPlaneRepository:
                 row["baseline_start"],
                 row["baseline_end"],
                 row["baseline_kind"],
-                row["created_at"],
-                row.get("source_observed_at") or None,
+                _as_text(row.get("created_at")).strip() or default_created_at,
+                _as_text(row.get("source_observed_at")).strip() or None,
                 source_run_id or "",
             )
             for row in rows

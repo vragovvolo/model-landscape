@@ -825,6 +825,7 @@ def _derive_drift_rows(
             histograms_exact = (
                 ref_hist is not None
                 and cur_hist is not None
+                and len(ref_hist.counts) > 1
                 and bool(baseline_stats["histogram_edges_compatible"])
                 and bool(current_stats["histogram_edges_compatible"])
                 and histogram_edges_compatible(ref_hist.edges, cur_hist.edges)

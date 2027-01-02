@@ -2251,3 +2251,301 @@ def test_spark_numeric_drift_strict_schema_version_validation_and_warning_diagno
         "Rejected 6 numeric feature profile row(s)" in message and "hist_strict_v1" in message
         for message in caplog.messages
     )
+
+
+def test_spark_append_refresh_result_preserves_earliest_created_at_without_jvm(
+    monkeypatch,
+) -> None:
+    import model_landscape.services.spark_refresh as spark_refresh_module
+
+    monkeypatch.setattr(spark_refresh_module, "F", _StubFunctions)
+    table_names = TableNames("main", "control_plane")
+    written_windows: list[dict[str, object]] = []
+
+    repo = SparkRefreshRepository.__new__(SparkRefreshRepository)
+    repo._spark = _StubSparkSession()
+    repo._table_names = table_names
+    repo.get_latest_published_generation_id = lambda model_key: "gen-1"
+    repo._copy_generation_state = lambda *args, **kwargs: None
+    repo._load_existing_window_created_at = lambda model_key, generation_ids: (
+        {"w-1": "2026-01-10T02:00:00+00:00"},
+        {
+            ("2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"): "2026-01-10T02:00:00+00:00",
+            ("2026-01-07", "2026-01-08", "2026-01-09", "2026-01-10"): "2026-01-11T03:00:00+00:00",
+        },
+    )
+    repo._delete_where = lambda table_name, predicate: None
+    repo._rewrite_quality_summary = lambda model_key, source_run_id=None: None
+    repo._sync_read_model = lambda: None
+    repo._typed_df_from_rows = lambda rows, **kwargs: _StubSparkFrame(rows)
+
+    def _record_append(table_name: str, frame) -> None:
+        if table_name == table_names.comparison_windows:
+            written_windows.extend(frame.rows)
+
+    repo._append_df_to_table = _record_append
+
+    repo.append_refresh_result(
+        "fraud_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-1",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-08",
+                    "window_end": "2026-01-09",
+                    "baseline_start": "2026-01-06",
+                    "baseline_end": "2026-01-07",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-10T18:00:00+00:00",
+                    "source_observed_at": "2026-01-10T18:00:00+00:00",
+                },
+                {
+                    "window_id": "w-2-matched-by-key",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-09",
+                    "window_end": "2026-01-10",
+                    "baseline_start": "2026-01-07",
+                    "baseline_end": "2026-01-08",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-11T18:00:00+00:00",
+                    "source_observed_at": "2026-01-11T18:00:00+00:00",
+                },
+                {
+                    "window_id": "w-3-new",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-10",
+                    "window_end": "2026-01-11",
+                    "baseline_start": "2026-01-08",
+                    "baseline_end": "2026-01-09",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-12T06:00:00+00:00",
+                    "source_observed_at": "2026-01-12T06:00:00+00:00",
+                },
+            ],
+            replace_current_incidents=False,
+            incident_history_replace_window_ids=(),
+        ),
+        source_run_id="gen-2",
+    )
+
+    by_id = {str(row["window_id"]): row for row in written_windows}
+    assert by_id["w-1"]["created_at"] == "2026-01-10T02:00:00+00:00"
+    assert by_id["w-1"]["source_observed_at"] == "2026-01-10T18:00:00+00:00"
+    assert by_id["w-2-matched-by-key"]["created_at"] == "2026-01-11T03:00:00+00:00"
+    assert by_id["w-2-matched-by-key"]["source_observed_at"] == "2026-01-11T18:00:00+00:00"
+    assert by_id["w-3-new"]["created_at"] == "2026-01-12T06:00:00+00:00"
+    assert by_id["w-3-new"]["source_observed_at"] == "2026-01-12T06:00:00+00:00"
+
+
+def test_spark_window_timestamps_and_append_preserve_earliest_created_at() -> None:
+    spark = _spark()
+    table_names = TableNames(catalog="main", schema="default")
+    refresh_runs_df = spark.createDataFrame(
+        [
+            {
+                "model_key": "fraud_v1",
+                "generation_id": "gen-1",
+                "published_at": "2026-01-12T00:05:00+00:00",
+                "completed_at": "2026-01-12T00:05:00+00:00",
+                "started_at": "2026-01-12T00:00:00+00:00",
+            }
+        ]
+    )
+    seed_repo = RecordingSparkAppendRepository(spark=spark, table_names=table_names)
+    windows_df = seed_repo._window_df_from_rows(
+        [
+            {
+                "window_id": "w-1",
+                "model_key": "fraud_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-09",
+                "window_end": "2026-01-10",
+                "baseline_start": "2026-01-07",
+                "baseline_end": "2026-01-08",
+                "baseline_kind": "rolling",
+                "created_at": "2026-01-10T06:00:00+00:00",
+                "source_observed_at": "2026-01-10T12:00:00+00:00",
+            },
+            {
+                "window_id": "w-1",
+                "model_key": "fraud_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-09",
+                "window_end": "2026-01-10",
+                "baseline_start": "2026-01-07",
+                "baseline_end": "2026-01-08",
+                "baseline_kind": "rolling",
+                "created_at": "2026-01-10T02:00:00+00:00",
+                "source_observed_at": "2026-01-10T08:00:00+00:00",
+            },
+        ],
+        source_run_id="gen-1",
+    )
+
+    appended_frames: dict[str, object] = {}
+
+    class _CapturingAppendRepo(RecordingSparkAppendRepository):
+        def _copy_generation_state(
+            self,
+            model_key: str,
+            *,
+            from_generation_id: str,
+            to_generation_id: str,
+        ) -> None:
+            del model_key, from_generation_id, to_generation_id
+
+        def _append_df_to_table(self, table_name: str, frame) -> None:
+            appended_frames[table_name] = frame
+            super()._append_df_to_table(table_name, frame)
+
+    repository = _CapturingAppendRepo(
+        spark=spark,
+        table_names=table_names,
+        table_frames={
+            table_names.refresh_runs: refresh_runs_df,
+            table_names.comparison_windows: windows_df,
+        },
+    )
+
+    key_1 = ("2026-01-07", "2026-01-08", "2026-01-09", "2026-01-10")
+    key_2 = ("2026-01-08", "2026-01-09", "2026-01-10", "2026-01-11")
+    assert repository.get_existing_window_timestamps("fraud_v1") == {
+        key_1: ("2026-01-10T12:00:00+00:00", "2026-01-10T02:00:00+00:00"),
+    }
+
+    repository.append_refresh_result(
+        "fraud_v1",
+        RefreshResult(
+            drift_rows=[],
+            quality_rows=[],
+            performance_rows=[],
+            incident_rows=[],
+            window_rows=[
+                {
+                    "window_id": "w-1",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-09",
+                    "window_end": "2026-01-10",
+                    "baseline_start": "2026-01-07",
+                    "baseline_end": "2026-01-08",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-11T06:00:00+00:00",
+                    "source_observed_at": "2026-01-11T06:00:00+00:00",
+                },
+                {
+                    "window_id": "w-2",
+                    "model_key": "fraud_v1",
+                    "window_grain": "daily",
+                    "window_start": "2026-01-10",
+                    "window_end": "2026-01-11",
+                    "baseline_start": "2026-01-08",
+                    "baseline_end": "2026-01-09",
+                    "baseline_kind": "rolling",
+                    "created_at": "2026-01-11T06:00:00+00:00",
+                    "source_observed_at": "2026-01-11T06:00:00+00:00",
+                },
+            ],
+            replace_current_incidents=False,
+            incident_history_replace_window_ids=(),
+        ),
+        source_run_id="gen-2",
+    )
+
+    gen2_runs_df = spark.createDataFrame(
+        [
+            {
+                "model_key": "fraud_v1",
+                "generation_id": "gen-2",
+                "published_at": "2026-01-12T01:05:00+00:00",
+                "completed_at": "2026-01-12T01:05:00+00:00",
+                "started_at": "2026-01-12T01:00:00+00:00",
+            }
+        ]
+    )
+    readback_repo = RecordingSparkPersistenceRepository(
+        spark=spark,
+        table_names=table_names,
+        table_frames={
+            table_names.refresh_runs: gen2_runs_df,
+            table_names.comparison_windows: appended_frames[table_names.comparison_windows],
+        },
+    )
+    assert readback_repo.get_existing_window_timestamps("fraud_v1") == {
+        key_1: ("2026-01-11T06:00:00+00:00", "2026-01-10T02:00:00+00:00"),
+        key_2: ("2026-01-11T06:00:00+00:00", "2026-01-11T06:00:00+00:00"),
+    }
+
+
+def test_window_df_from_rows_sanitizes_blank_and_na_timestamps() -> None:
+    import pandas as pd
+
+    repository = SparkRefreshRepository.__new__(SparkRefreshRepository)
+    captured_payload: list[dict[str, object]] = []
+
+    def _capture_typed_df(rows, **kwargs):
+        del kwargs
+        captured_payload.extend(rows)
+        return rows
+
+    repository._typed_df_from_rows = _capture_typed_df
+
+    repository._window_df_from_rows(
+        [
+            {
+                "window_id": "w-blank",
+                "model_key": "fraud_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-03",
+                "window_end": "2026-01-04",
+                "baseline_start": "2026-01-01",
+                "baseline_end": "2026-01-02",
+                "baseline_kind": "rolling",
+                "created_at": "   ",
+                "source_observed_at": "   ",
+            },
+            {
+                "window_id": "w-nat",
+                "model_key": "fraud_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-04",
+                "window_end": "2026-01-05",
+                "baseline_start": "2026-01-02",
+                "baseline_end": "2026-01-03",
+                "baseline_kind": "rolling",
+                "created_at": pd.NaT,
+                "source_observed_at": pd.NaT,
+            },
+            {
+                "window_id": "w-na",
+                "model_key": "fraud_v1",
+                "window_grain": "daily",
+                "window_start": "2026-01-05",
+                "window_end": "2026-01-06",
+                "baseline_start": "2026-01-03",
+                "baseline_end": "2026-01-04",
+                "baseline_kind": "rolling",
+                "created_at": pd.NA,
+                "source_observed_at": pd.NA,
+            },
+        ],
+        source_run_id="gen-sanitize",
+    )
+
+    by_window_id = {str(row["window_id"]): row for row in captured_payload}
+    for window_id in ("w-blank", "w-nat", "w-na"):
+        created_at = by_window_id[window_id]["created_at"]
+        source_observed_at = by_window_id[window_id]["source_observed_at"]
+        assert isinstance(created_at, str)
+        assert created_at.strip() != ""
+        assert created_at not in {"NaT", "<NA>"}
+        assert not pd.isna(pd.to_datetime(created_at, errors="coerce", utc=True))
+        assert source_observed_at is None
