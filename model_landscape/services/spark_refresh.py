@@ -32,8 +32,12 @@ from model_landscape.services.class_filters import (
 )
 from model_landscape.services.control_plane import (
     ControlPlaneRepository,
+    _as_text,
     _is_not_found_error,
     _parse_utc_timestamp,
+    _pick_earliest_timestamp,
+    _pick_latest_timestamp,
+    _preserve_window_created_at_rows,
     _resolve_source_labels_join_col,
 )
 from model_landscape.services.incidents import build_incident_history, build_incidents
@@ -749,10 +753,12 @@ class SparkRefreshRepository(ControlPlaneRepository):
         source_run_id: str | None = None,
         default_model_key: str | None = None,
     ) -> DataFrame:
+        default_created_at = _current_utc_timestamp_string()
         payload = [
             {
                 **row,
-                "source_observed_at": str(row.get("source_observed_at") or "").strip() or None,
+                "created_at": _as_text(row.get("created_at")).strip() or default_created_at,
+                "source_observed_at": _as_text(row.get("source_observed_at")).strip() or None,
                 "source_run_id": source_run_id or "",
             }
             for row in rows
@@ -1266,9 +1272,9 @@ class SparkRefreshRepository(ControlPlaneRepository):
             return None
         return f"{row['watermark']}|{int(row['label_count'] or 0)}"
 
-    def get_existing_window_observations(
+    def get_existing_window_timestamps(
         self, model_key: str
-    ) -> dict[tuple[str, str, str, str], str | None]:
+    ) -> dict[tuple[str, str, str, str], tuple[str | None, str | None]]:
         generation_id = self.get_latest_published_generation_id(model_key)
         if not generation_id:
             return {}
@@ -1342,7 +1348,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
                 if not _is_not_found_error(error):
                     raise
                 rows = []
-        observations: dict[tuple[str, str, str, str], str | None] = {}
+        timestamps: dict[tuple[str, str, str, str], tuple[str | None, str | None]] = {}
         for row in rows:
             key = (
                 _iso_date(row["baseline_start"]) or "",
@@ -1350,23 +1356,102 @@ class SparkRefreshRepository(ControlPlaneRepository):
                 _iso_date(row["window_start"]) or "",
                 _iso_date(row["window_end"]) or "",
             )
-            observed_raw = row.get("source_observed_at")
             created_raw = row.get("created_at")
-            raw_text = (
+            created_raw_text = (str(created_raw).strip() if created_raw is not None else "") or None
+            parsed_created = _parse_utc_timestamp(created_raw_text)
+            created_text = (
+                parsed_created.isoformat() if parsed_created is not None else created_raw_text
+            )
+            observed_raw = row.get("source_observed_at")
+            observed_raw_text = (
                 (str(observed_raw).strip() if observed_raw is not None else "")
-                or (str(created_raw).strip() if created_raw is not None else "")
+                or created_raw_text
                 or None
             )
-            parsed_ts = _parse_utc_timestamp(raw_text)
-            observed_text = parsed_ts.isoformat() if parsed_ts is not None else raw_text
-            if key not in observations:
-                observations[key] = observed_text
-            elif observed_text is not None:
-                previous_ts = _parse_utc_timestamp(observations[key])
-                current_ts = _parse_utc_timestamp(observed_text)
-                if previous_ts is None or (current_ts is not None and current_ts > previous_ts):
-                    observations[key] = observed_text
-        return observations
+            parsed_observed = _parse_utc_timestamp(observed_raw_text)
+            observed_text = (
+                parsed_observed.isoformat() if parsed_observed is not None else observed_raw_text
+            )
+            prev_observed, prev_created = timestamps.get(key, (None, None))
+            timestamps[key] = (
+                _pick_latest_timestamp(prev_observed, observed_text),
+                _pick_earliest_timestamp(prev_created, created_text),
+            )
+        return timestamps
+
+    def get_existing_window_observations(
+        self, model_key: str
+    ) -> dict[tuple[str, str, str, str], str | None]:
+        return {
+            key: observed_at
+            for key, (observed_at, _) in self.get_existing_window_timestamps(model_key).items()
+        }
+
+    def _load_existing_window_created_at(
+        self,
+        model_key: str,
+        generation_ids: list[str],
+    ) -> tuple[dict[str, str], dict[tuple[str, str, str, str], str]]:
+        try:
+            table_df = self._read_table(self._table_names.comparison_windows)
+            table_columns = set(table_df.columns)
+            if "created_at" not in table_columns:
+                return {}, {}
+            iso_utc_format = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX"
+            filtered = table_df.filter(F.col("model_key") == F.lit(model_key))
+            if generation_ids and "source_run_id" in table_columns:
+                filtered = filtered.filter(F.col("source_run_id").isin(generation_ids))
+            window_id_expr = (
+                F.col("window_id").cast("string").alias("window_id")
+                if "window_id" in table_columns
+                else F.lit("").alias("window_id")
+            )
+            frame = filtered.select(
+                window_id_expr,
+                F.date_format(F.col("baseline_start"), "yyyy-MM-dd").alias("baseline_start"),
+                F.date_format(F.col("baseline_end"), "yyyy-MM-dd").alias("baseline_end"),
+                F.date_format(F.col("window_start"), "yyyy-MM-dd").alias("window_start"),
+                F.date_format(F.col("window_end"), "yyyy-MM-dd").alias("window_end"),
+                F.date_format(F.to_timestamp(F.col("created_at")), iso_utc_format).alias(
+                    "created_at"
+                ),
+            )
+            rows = list(_iter_local_rows(frame))
+        except Exception as error:
+            logger.warning(
+                "Could not read existing comparison_windows created_at for %s; "
+                "using incoming window timestamps: %s",
+                model_key,
+                error,
+            )
+            return {}, {}
+        by_id: dict[str, str] = {}
+        by_key: dict[tuple[str, str, str, str], str] = {}
+        for row in rows:
+            created_raw = row.get("created_at")
+            created_raw_text = (str(created_raw).strip() if created_raw is not None else "") or None
+            parsed_created = _parse_utc_timestamp(created_raw_text)
+            created_text = (
+                parsed_created.isoformat() if parsed_created is not None else created_raw_text
+            )
+            if not created_text:
+                continue
+            window_id = str(row.get("window_id") or "").strip()
+            if window_id:
+                picked = _pick_earliest_timestamp(by_id.get(window_id), created_text)
+                if picked is not None:
+                    by_id[window_id] = picked
+            key = (
+                _iso_date(row.get("baseline_start")) or "",
+                _iso_date(row.get("baseline_end")) or "",
+                _iso_date(row.get("window_start")) or "",
+                _iso_date(row.get("window_end")) or "",
+            )
+            if all(key):
+                picked_key = _pick_earliest_timestamp(by_key.get(key), created_text)
+                if picked_key is not None:
+                    by_key[key] = picked_key
+        return by_id, by_key
 
     def get_existing_window_keys(self, model_key: str) -> set[tuple[str, str, str, str]]:
         return set(self.get_existing_window_observations(model_key).keys())
@@ -2362,6 +2447,22 @@ class SparkRefreshRepository(ControlPlaneRepository):
             for row in result.daily_label_metric_rows
             if str(row.get("profile_date") or "")
         }
+        window_rows_to_insert = list(result.window_rows)
+        if window_rows_to_insert:
+            lookup_generation_ids = [
+                gen_id
+                for gen_id in dict.fromkeys((previous_generation_id, generation_id))
+                if gen_id
+            ]
+            existing_by_id, existing_by_key = self._load_existing_window_created_at(
+                model_key, lookup_generation_ids
+            )
+            window_rows_to_insert = _preserve_window_created_at_rows(
+                window_rows_to_insert,
+                existing_by_id=existing_by_id,
+                existing_by_key=existing_by_key,
+            )
+
         _delete_composite_windows(
             self._table_names.drift_metrics,
             drift_windows,
@@ -2430,7 +2531,7 @@ class SparkRefreshRepository(ControlPlaneRepository):
         self._append_df_to_table(
             self._table_names.comparison_windows,
             self._window_df_from_rows(
-                result.window_rows, source_run_id=generation_id, default_model_key=model_key
+                window_rows_to_insert, source_run_id=generation_id, default_model_key=model_key
             ),
         )
         self._append_df_to_table(
