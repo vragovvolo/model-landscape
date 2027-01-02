@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -68,8 +69,13 @@ def _xgboost_objective(model: Any) -> str:
     return ""
 
 
+def is_hard_label_booster(model: Any) -> bool:
+    """True if ``model`` is a Booster whose default ``predict`` outputs hard class labels."""
+    return _xgboost_objective(model) in {"binary:hinge", "multi:softmax"}
+
+
 def _is_raw_margin_booster(model: Any, raw: np.ndarray) -> bool:
-    if _xgboost_objective(model) in {"binary:logitraw", "binary:hinge"}:
+    if _xgboost_objective(model) == "binary:logitraw":
         return True
     finite = raw[np.isfinite(raw)]
     return bool(finite.size > 0 and (np.min(finite) < 0.0 or np.max(finite) > 1.0))
@@ -104,11 +110,21 @@ def booster_class_scores(model: Any, X: Any) -> np.ndarray:
     with columns ``[1 - p, p]`` for probabilities or ``[-m, m]`` for raw
     margins so downstream code can treat binary and multi-class uniformly.
     """
-    if _xgboost_objective(model) == "multi:softmax":
+    objective = _xgboost_objective(model)
+    if objective == "multi:softmax":
         raise ValueError(
             "XGBoost Booster with objective='multi:softmax' outputs class indices rather than "
             "class scores. Train with objective='multi:softprob' for score-based panels, or "
             "pass predicted labels to <panel>.from_predictions(y_true, y_pred)."
+        )
+    if objective == "binary:hinge":
+        raise ValueError(
+            "XGBoost Booster with objective='binary:hinge' outputs hard class labels (0/1) "
+            "rather than continuous scores or calibrated probabilities. Train with "
+            "objective='binary:logistic' or 'binary:logitraw' for score-based panels, compute "
+            "raw margins with predict(..., output_margin=True) and call "
+            "<panel>.from_scores(y_true, y_score), or use label-based panels such as "
+            "confusion_matrix or classification_report."
         )
     raw = booster_predict_raw(model, X)
     if raw.ndim == 2 and raw.shape[1] == 1:
@@ -118,3 +134,34 @@ def booster_class_scores(model: Any, X: Any) -> np.ndarray:
             return np.column_stack([-raw, raw])
         return np.column_stack([1.0 - raw, raw])
     return raw
+
+
+def booster_predict_labels(model: Any, X: Any, classes: Sequence[Any]) -> np.ndarray:
+    """Map hard class indices from a Booster's ``predict`` output through ``classes``."""
+    if len(classes) == 0:
+        raise ValueError("classes must be a non-empty sequence.")
+    raw = booster_predict_raw(model, X)
+    if raw.ndim == 2 and raw.shape[1] == 1:
+        raw = raw[:, 0]
+    if raw.ndim != 1:
+        raise ValueError(
+            f"Expected 1-D hard class index predictions from Booster, got shape {raw.shape}."
+        )
+    if raw.size == 0:
+        return np.asarray([], dtype=np.asarray(classes).dtype)
+    arr = np.asarray(raw, dtype=float)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Booster predicted non-finite class indices.")
+    rounded = np.rint(arr)
+    if not np.allclose(arr, rounded, rtol=0.0, atol=1e-6):
+        raise ValueError(
+            "Expected integer-valued class indices from hard-label Booster predictions."
+        )
+    n_classes = len(classes)
+    if np.any((rounded < 0.0) | (rounded >= n_classes)):
+        raise ValueError(
+            f"Booster predicted class indices outside [0, {n_classes - 1}]: "
+            f"min={float(np.min(rounded)):g}, max={float(np.max(rounded)):g}."
+        )
+    indices = rounded.astype(int)
+    return np.asarray([classes[int(i)] for i in indices])
