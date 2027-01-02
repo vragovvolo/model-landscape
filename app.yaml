@@ -1,7 +1,7 @@
 command:
   - gunicorn
-  - --bind
-  - "0.0.0.0:8000"
+  - --config
+  - "python:model_landscape.gunicorn_config"
   - --workers
   - "2"
   - --threads
@@ -21,6 +21,14 @@ env:
     value: ""
   - name: SQL_WAREHOUSE_ID
     valueFrom: sql_warehouse
+  - name: USE_LAKEBASE_READ_MODEL
+    value: "false"
+  - name: LAKEBASE_INSTANCE_NAME
+    value: ""
+  - name: LAKEBASE_DATABASE_NAME
+    value: ""
+  - name: LAKEBASE_PGUSER
+    value: ""
   - name: LAKEBASE_SCHEMA
     value: model_landscape_ui
   - name: REFRESH_JOB_ID

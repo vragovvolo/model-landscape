@@ -19,8 +19,8 @@ REFRESH_JOB_PYPI_DEPENDENCIES: tuple[str, ...] = (
 
 APP_START_COMMAND: tuple[str, ...] = (
     "gunicorn",
-    "--bind",
-    "0.0.0.0:8000",
+    "--config",
+    "python:model_landscape.gunicorn_config",
     "--workers",
     "2",
     "--threads",
@@ -53,7 +53,9 @@ class ManualAppSettings:
     bootstrap_refresh_job_name: str = ""
     lakebase_instance_name: str = ""
     lakebase_database_name: str = ""
+    lakebase_pguser: str = ""
     lakebase_schema: str = "model_landscape_ui"
+    use_lakebase_read_model: bool | None = None
 
     def resolved_refresh_job_name(self) -> str:
         if self.refresh_job_id.strip():
@@ -87,6 +89,13 @@ class ManualRefreshJobSettings:
 
 def build_manual_app_yaml(settings: ManualAppSettings) -> str:
     refresh_job_name = settings.resolved_refresh_job_name()
+    use_lakebase_read_model = (
+        bool(settings.use_lakebase_read_model)
+        if settings.use_lakebase_read_model is not None
+        else bool(
+            settings.lakebase_instance_name.strip() or settings.lakebase_database_name.strip()
+        )
+    )
     lines = [
         "command:",
         *[
@@ -105,10 +114,14 @@ def build_manual_app_yaml(settings: ManualAppSettings) -> str:
         f"    value: {_yaml_string(settings.control_plane_schema)}",
         "  - name: SQL_WAREHOUSE_ID",
         f"    value: {_yaml_string(settings.sql_warehouse_id)}",
+        "  - name: USE_LAKEBASE_READ_MODEL",
+        f"    value: {_yaml_string('true' if use_lakebase_read_model else 'false')}",
         "  - name: LAKEBASE_INSTANCE_NAME",
         f"    value: {_yaml_string(settings.lakebase_instance_name)}",
         "  - name: LAKEBASE_DATABASE_NAME",
         f"    value: {_yaml_string(settings.lakebase_database_name)}",
+        "  - name: LAKEBASE_PGUSER",
+        f"    value: {_yaml_string(settings.lakebase_pguser)}",
         "  - name: LAKEBASE_SCHEMA",
         f"    value: {_yaml_string(settings.lakebase_schema)}",
         "  - name: REFRESH_JOB_ID",

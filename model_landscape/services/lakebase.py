@@ -83,6 +83,35 @@ def _is_missing_relation_error(error: BaseException) -> bool:
     return "undefinedtable" in message or ("relation" in message and "does not exist" in message)
 
 
+def _is_missing_column_error(error: BaseException) -> bool:
+    sqlstate = str(getattr(error, "sqlstate", "") or "").upper()
+    if sqlstate == "42703":
+        return True
+    message = str(error).lower()
+    return "undefinedcolumn" in message or ("column" in message and "does not exist" in message)
+
+
+def _datetime_to_epoch_us(value: datetime) -> int:
+    utc_value = value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    delta = utc_value - datetime(1970, 1, 1, tzinfo=UTC)
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+_projection_watermark_lock = threading.Lock()
+_last_projection_watermark_us = 0
+
+
+def next_projection_watermark_us() -> int:
+    """Return a strictly monotonic UTC epoch timestamp in microseconds."""
+    global _last_projection_watermark_us
+    with _projection_watermark_lock:
+        now_us = _datetime_to_epoch_us(datetime.now(UTC))
+        if now_us <= _last_projection_watermark_us:
+            now_us = _last_projection_watermark_us + 1
+        _last_projection_watermark_us = now_us
+        return now_us
+
+
 def _is_connection_closed(conn: object) -> bool:
     return bool(getattr(conn, "closed", False)) or bool(getattr(conn, "broken", False))
 
@@ -96,6 +125,20 @@ def _close_raw_connection(conn: object | None) -> None:
             close_fn()
         except Exception:  # pragma: no cover - best effort cleanup
             logger.debug("Closing Lakebase connection failed", exc_info=True)
+
+
+def _close_all_raw_connections(to_close: list[Any]) -> None:
+    """Close every connection in ``to_close`` best-effort, re-raising the first BaseException."""
+    first_error: BaseException | None = None
+    while to_close:
+        stale = to_close.pop()
+        try:
+            _close_raw_connection(stale)
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
 
 
 class LakebaseTransaction:
@@ -441,6 +484,8 @@ class LakebaseConnection:
                         checked_out = (conn, self._pool_generation, True)
                         break
                     if checked_out is not None:
+                        if to_close:
+                            self._pool_cond.notify_all()
                         break
 
                 if (
@@ -456,6 +501,8 @@ class LakebaseConnection:
                 if self._open_count < self._max_connections:
                     self._open_count += 1
                     generation = self._pool_generation
+                    if to_close and self._open_count < self._max_connections:
+                        self._pool_cond.notify_all()
                     break
 
                 remaining = deadline - self._clock()
@@ -463,24 +510,37 @@ class LakebaseConnection:
                     raise TimeoutError("Timed out waiting for an available Lakebase connection")
                 self._pool_cond.wait(timeout=remaining)
 
-        for stale in to_close:
-            _close_raw_connection(stale)
-
         if checked_out is not None:
+            try:
+                _close_all_raw_connections(to_close)
+            except BaseException:
+                self._checkin_connection(checked_out[0], checked_out[1])
+                with self._pool_cond:
+                    self._pool_cond.notify_all()
+                raise
             return checked_out
 
+        conn: Any | None = None
         try:
+            _close_all_raw_connections(to_close)
             conn, password_generation = self._open_connection_with_generation()
-        except BaseException:
             with self._pool_cond:
+                self._active_connections[id(conn)] = conn
+                if password_generation:
+                    self._connection_password_generations[id(conn)] = password_generation
+        except BaseException:
+            should_close_new = False
+            with self._pool_cond:
+                if conn is not None:
+                    self._active_connections.pop(id(conn), None)
+                    self._connection_password_generations.pop(id(conn), None)
+                    should_close_new = True
                 self._open_count = max(0, self._open_count - 1)
-                self._pool_cond.notify()
+                self._pool_cond.notify_all()
+            if should_close_new:
+                _close_raw_connection(conn)
             raise
 
-        with self._pool_cond:
-            self._active_connections[id(conn)] = conn
-            if password_generation:
-                self._connection_password_generations[id(conn)] = password_generation
         return conn, generation, False
 
     def _checkin_connection(self, conn: Any, generation: int) -> None:
@@ -664,7 +724,8 @@ class LakebaseConnection:
         try:
             frame = _run_on(conn)
         except Exception as error:
-            if _is_missing_relation_error(error) and not _is_connection_closed(conn):
+            missing_object = _is_missing_relation_error(error) or _is_missing_column_error(error)
+            if missing_object and not _is_connection_closed(conn):
                 self._checkin_connection(conn, generation)
                 raise
             is_auth = _is_auth_error(error)
@@ -788,6 +849,7 @@ class LakebaseReadModel:
         self._schema = validate_single_identifier(schema)
         self._sync_lock = threading.Lock()
         self._last_synced_at: datetime | None = None
+        self._schema_ensured = False
 
     @property
     def configured(self) -> bool:
@@ -818,6 +880,14 @@ class LakebaseReadModel:
             return
         yield self._connection
 
+    @staticmethod
+    def datetime_to_epoch_us(value: datetime) -> int:
+        return _datetime_to_epoch_us(value)
+
+    @staticmethod
+    def next_watermark_us() -> int:
+        return next_projection_watermark_us()
+
     def _next_sync_timestamp(self) -> datetime:
         with self._sync_lock:
             now = datetime.now(UTC)
@@ -826,68 +896,120 @@ class LakebaseReadModel:
             self._last_synced_at = now
             return now
 
-    def ensure_schema(self) -> None:
+    def ensure_schema(self, *, force: bool = False) -> None:
         if not self.configured:
             return
-        with self._transaction() as tx:
-            tx.execute(f'CREATE SCHEMA IF NOT EXISTS "{self._schema}"')
-            tx.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS {self.inventory_table} (
-                    model_key TEXT PRIMARY KEY,
-                    display_name TEXT NOT NULL,
-                    source_table TEXT NOT NULL,
-                    feature_count INTEGER NOT NULL,
-                    labels_table TEXT NOT NULL,
-                    feature_columns TEXT[] NOT NULL,
-                    categorical_columns TEXT[] NOT NULL,
-                    slice_columns TEXT[] NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL
+        if self._schema_ensured and not force:
+            return
+        with self._sync_lock:
+            if self._schema_ensured and not force:
+                return
+            with self._transaction() as tx:
+                tx.execute(f'CREATE SCHEMA IF NOT EXISTS "{self._schema}"')
+                tx.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {self.inventory_table} (
+                        model_key TEXT PRIMARY KEY,
+                        display_name TEXT NOT NULL,
+                        source_table TEXT NOT NULL,
+                        feature_count INTEGER NOT NULL,
+                        labels_table TEXT NOT NULL,
+                        feature_columns TEXT[] NOT NULL,
+                        categorical_columns TEXT[] NOT NULL,
+                        slice_columns TEXT[] NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            tx.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS {self.summary_table} (
-                    model_key TEXT PRIMARY KEY,
-                    display_name TEXT NOT NULL,
-                    max_psi DOUBLE PRECISION,
-                    feature_count INTEGER,
-                    latest_window_end DATE,
-                    total_rows BIGINT,
-                    latest_data_date DATE,
-                    last_refresh_at TIMESTAMPTZ,
-                    open_incident_count INTEGER NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL
+                tx.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {self.summary_table} (
+                        model_key TEXT PRIMARY KEY,
+                        display_name TEXT NOT NULL,
+                        max_psi DOUBLE PRECISION,
+                        feature_count INTEGER,
+                        latest_window_end DATE,
+                        total_rows BIGINT,
+                        latest_data_date DATE,
+                        last_refresh_at TIMESTAMPTZ,
+                        open_incident_count INTEGER NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            tx.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS {self.incidents_table} (
-                    model_key TEXT NOT NULL,
-                    feature_name TEXT NOT NULL,
-                    metric_name TEXT NOT NULL,
-                    severity TEXT NOT NULL,
-                    metric_value DOUBLE PRECISION,
-                    window_end DATE,
-                    observed_at TIMESTAMPTZ,
-                    updated_at TIMESTAMPTZ NOT NULL,
-                    PRIMARY KEY (model_key, feature_name, metric_name)
+                tx.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {self.incidents_table} (
+                        model_key TEXT NOT NULL,
+                        feature_name TEXT NOT NULL,
+                        metric_name TEXT NOT NULL,
+                        severity TEXT NOT NULL,
+                        metric_value DOUBLE PRECISION,
+                        window_end DATE,
+                        observed_at TIMESTAMPTZ,
+                        updated_at TIMESTAMPTZ NOT NULL,
+                        PRIMARY KEY (model_key, feature_name, metric_name)
+                    )
+                    """
                 )
-                """
-            )
-            tx.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS {self.metadata_table} (
-                    projection_name TEXT PRIMARY KEY,
-                    last_synced_at TIMESTAMPTZ NOT NULL,
-                    sync_generation TEXT NOT NULL,
-                    monitor_count INTEGER NOT NULL,
-                    incident_count INTEGER NOT NULL
+                tx.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {self.metadata_table} (
+                        projection_name TEXT PRIMARY KEY,
+                        last_synced_at TIMESTAMPTZ NOT NULL,
+                        sync_generation TEXT NOT NULL,
+                        monitor_count INTEGER NOT NULL,
+                        incident_count INTEGER NOT NULL,
+                        source_revision TEXT NOT NULL DEFAULT '',
+                        source_watermark_us BIGINT NOT NULL DEFAULT 0,
+                        sync_status TEXT NOT NULL DEFAULT 'ready',
+                        last_error TEXT NOT NULL DEFAULT ''
+                    )
+                    """
                 )
-                """
-            )
+                for column_ddl in (
+                    "source_revision TEXT NOT NULL DEFAULT ''",
+                    "source_watermark_us BIGINT NOT NULL DEFAULT 0",
+                    "sync_status TEXT NOT NULL DEFAULT 'ready'",
+                    "last_error TEXT NOT NULL DEFAULT ''",
+                ):
+                    tx.execute(
+                        f"ALTER TABLE {self.metadata_table} ADD COLUMN IF NOT EXISTS {column_ddl}"
+                    )
+            self._schema_ensured = True
+
+    def mark_projection_degraded(
+        self,
+        error_message: str,
+        *,
+        max_watermark_us: int | None = None,
+    ) -> None:
+        """Best-effort mark the shared dashboard projection degraded after a sync failure."""
+        if not self.configured:
+            return
+        truncated_error = _clean_text(error_message).strip()[:500]
+        try:
+            if max_watermark_us is None:
+                self._connection.execute(
+                    f"""
+                    UPDATE {self.metadata_table}
+                    SET sync_status = %s, last_error = %s
+                    WHERE projection_name = %s
+                    """,
+                    ("degraded", truncated_error, "dashboard"),
+                )
+            else:
+                self._connection.execute(
+                    f"""
+                    UPDATE {self.metadata_table}
+                    SET sync_status = %s, last_error = %s
+                    WHERE projection_name = %s
+                      AND source_watermark_us <= %s
+                    """,
+                    ("degraded", truncated_error, "dashboard", int(max_watermark_us)),
+                )
+        except Exception:
+            logger.debug("Best-effort Lakebase degraded marker update failed", exc_info=True)
 
     def replace_dashboard_projection(
         self,
@@ -895,11 +1017,18 @@ class LakebaseReadModel:
         configs: list[MonitorConfig],
         summary: pd.DataFrame,
         incidents: pd.DataFrame,
-    ) -> None:
+        source_revision: str = "",
+        source_watermark_us: int | None = None,
+    ) -> bool:
         if not self.configured:
-            return
-        self.ensure_schema()
+            return False
         synced_at = self._next_sync_timestamp()
+        incoming_revision = _clean_text(source_revision).strip()
+        incoming_watermark_us = (
+            _datetime_to_epoch_us(synced_at)
+            if source_watermark_us is None
+            else int(source_watermark_us)
+        )
         sync_generation = uuid4().hex
         inventory_rows = [
             (
@@ -944,116 +1073,289 @@ class LakebaseReadModel:
             for _, row in incidents.iterrows()
         ]
 
-        with self._transaction() as tx:
-            tx.execute_many(
-                f"""
-                INSERT INTO {self.inventory_table} (
-                    model_key, display_name, source_table, feature_count, labels_table,
-                    feature_columns, categorical_columns, slice_columns, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (model_key) DO UPDATE SET
-                    display_name = EXCLUDED.display_name,
-                    source_table = EXCLUDED.source_table,
-                    feature_count = EXCLUDED.feature_count,
-                    labels_table = EXCLUDED.labels_table,
-                    feature_columns = EXCLUDED.feature_columns,
-                    categorical_columns = EXCLUDED.categorical_columns,
-                    slice_columns = EXCLUDED.slice_columns,
-                    updated_at = EXCLUDED.updated_at
-                """,
-                inventory_rows,
-            )
-            tx.execute_many(
-                f"""
-                INSERT INTO {self.summary_table} (
-                    model_key, display_name, max_psi, feature_count, latest_window_end,
-                    total_rows, latest_data_date, last_refresh_at, open_incident_count, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (model_key) DO UPDATE SET
-                    display_name = EXCLUDED.display_name,
-                    max_psi = EXCLUDED.max_psi,
-                    feature_count = EXCLUDED.feature_count,
-                    latest_window_end = EXCLUDED.latest_window_end,
-                    total_rows = EXCLUDED.total_rows,
-                    latest_data_date = EXCLUDED.latest_data_date,
-                    last_refresh_at = EXCLUDED.last_refresh_at,
-                    open_incident_count = EXCLUDED.open_incident_count,
-                    updated_at = EXCLUDED.updated_at
-                """,
-                summary_rows,
-            )
-            tx.execute_many(
-                f"""
-                INSERT INTO {self.incidents_table} (
-                    model_key, feature_name, metric_name, severity, metric_value,
-                    window_end, observed_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (model_key, feature_name, metric_name) DO UPDATE SET
-                    severity = EXCLUDED.severity,
-                    metric_value = EXCLUDED.metric_value,
-                    window_end = EXCLUDED.window_end,
-                    observed_at = EXCLUDED.observed_at,
-                    updated_at = EXCLUDED.updated_at
-                """,
-                incident_rows,
-            )
-
-            if inventory_rows:
+        try:
+            self.ensure_schema()
+            with self._transaction() as tx:
+                # Insert a sentinel row when absent so concurrent first-sync
+                # transactions serialize on the primary key before FOR UPDATE.
                 tx.execute(
-                    f"DELETE FROM {self.inventory_table} WHERE updated_at <> %s",
-                    (synced_at,),
+                    f"""
+                    INSERT INTO {self.metadata_table} (
+                        projection_name,
+                        last_synced_at,
+                        sync_generation,
+                        monitor_count,
+                        incident_count,
+                        source_revision,
+                        source_watermark_us,
+                        sync_status,
+                        last_error
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (projection_name) DO NOTHING
+                    """,
+                    ("dashboard", synced_at, "", 0, 0, "", 0, "initializing", ""),
                 )
-            else:
-                tx.execute(f"DELETE FROM {self.inventory_table}")
+                existing = tx.query(
+                    f"""
+                    SELECT source_watermark_us, source_revision, sync_status
+                    FROM {self.metadata_table}
+                    WHERE projection_name = %s
+                    FOR UPDATE
+                    """,
+                    ("dashboard",),
+                )
+                if not existing.empty:
+                    existing_row = existing.iloc[0]
+                    raw_watermark = existing_row.get("source_watermark_us")
+                    existing_watermark_us = 0
+                    if raw_watermark is not None and not pd.isna(raw_watermark):
+                        existing_watermark_us = int(raw_watermark)
+                    existing_revision = _clean_text(existing_row.get("source_revision")).strip()
+                    existing_status = (
+                        _clean_text(existing_row.get("sync_status")).strip().lower() or "ready"
+                    )
+                    if existing_status != "initializing":
+                        if existing_watermark_us > incoming_watermark_us:
+                            logger.info(
+                                "Skipping older dashboard projection sync (incoming_watermark_us=%s < current=%s)",
+                                incoming_watermark_us,
+                                existing_watermark_us,
+                            )
+                            return False
+                        if (
+                            existing_watermark_us == incoming_watermark_us
+                            and existing_status == "ready"
+                            and incoming_revision
+                            and existing_revision == incoming_revision
+                        ):
+                            return True
 
-            if summary_rows:
+                tx.execute_many(
+                    f"""
+                    INSERT INTO {self.inventory_table} (
+                        model_key, display_name, source_table, feature_count, labels_table,
+                        feature_columns, categorical_columns, slice_columns, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (model_key) DO UPDATE SET
+                        display_name = EXCLUDED.display_name,
+                        source_table = EXCLUDED.source_table,
+                        feature_count = EXCLUDED.feature_count,
+                        labels_table = EXCLUDED.labels_table,
+                        feature_columns = EXCLUDED.feature_columns,
+                        categorical_columns = EXCLUDED.categorical_columns,
+                        slice_columns = EXCLUDED.slice_columns,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    inventory_rows,
+                )
+                tx.execute_many(
+                    f"""
+                    INSERT INTO {self.summary_table} (
+                        model_key, display_name, max_psi, feature_count, latest_window_end,
+                        total_rows, latest_data_date, last_refresh_at, open_incident_count, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (model_key) DO UPDATE SET
+                        display_name = EXCLUDED.display_name,
+                        max_psi = EXCLUDED.max_psi,
+                        feature_count = EXCLUDED.feature_count,
+                        latest_window_end = EXCLUDED.latest_window_end,
+                        total_rows = EXCLUDED.total_rows,
+                        latest_data_date = EXCLUDED.latest_data_date,
+                        last_refresh_at = EXCLUDED.last_refresh_at,
+                        open_incident_count = EXCLUDED.open_incident_count,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    summary_rows,
+                )
+                tx.execute_many(
+                    f"""
+                    INSERT INTO {self.incidents_table} (
+                        model_key, feature_name, metric_name, severity, metric_value,
+                        window_end, observed_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (model_key, feature_name, metric_name) DO UPDATE SET
+                        severity = EXCLUDED.severity,
+                        metric_value = EXCLUDED.metric_value,
+                        window_end = EXCLUDED.window_end,
+                        observed_at = EXCLUDED.observed_at,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    incident_rows,
+                )
+
+                if inventory_rows:
+                    tx.execute(
+                        f"DELETE FROM {self.inventory_table} WHERE updated_at <> %s",
+                        (synced_at,),
+                    )
+                else:
+                    tx.execute(f"DELETE FROM {self.inventory_table}")
+
+                if summary_rows:
+                    tx.execute(
+                        f"DELETE FROM {self.summary_table} WHERE updated_at <> %s",
+                        (synced_at,),
+                    )
+                else:
+                    tx.execute(f"DELETE FROM {self.summary_table}")
+
+                if incident_rows:
+                    tx.execute(
+                        f"DELETE FROM {self.incidents_table} WHERE updated_at <> %s",
+                        (synced_at,),
+                    )
+                else:
+                    tx.execute(f"DELETE FROM {self.incidents_table}")
+
                 tx.execute(
-                    f"DELETE FROM {self.summary_table} WHERE updated_at <> %s",
-                    (synced_at,),
+                    f"""
+                    INSERT INTO {self.metadata_table} (
+                        projection_name,
+                        last_synced_at,
+                        sync_generation,
+                        monitor_count,
+                        incident_count,
+                        source_revision,
+                        source_watermark_us,
+                        sync_status,
+                        last_error
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (projection_name) DO UPDATE SET
+                        last_synced_at = EXCLUDED.last_synced_at,
+                        sync_generation = EXCLUDED.sync_generation,
+                        monitor_count = EXCLUDED.monitor_count,
+                        incident_count = EXCLUDED.incident_count,
+                        source_revision = EXCLUDED.source_revision,
+                        source_watermark_us = EXCLUDED.source_watermark_us,
+                        sync_status = EXCLUDED.sync_status,
+                        last_error = EXCLUDED.last_error
+                    WHERE {self.metadata_table}.sync_status = 'initializing'
+                       OR {self.metadata_table}.source_watermark_us <= EXCLUDED.source_watermark_us
+                    """,
+                    (
+                        "dashboard",
+                        synced_at,
+                        sync_generation,
+                        len(inventory_rows),
+                        len(incident_rows),
+                        incoming_revision,
+                        incoming_watermark_us,
+                        "ready",
+                        "",
+                    ),
                 )
-            else:
-                tx.execute(f"DELETE FROM {self.summary_table}")
-
-            if incident_rows:
-                tx.execute(
-                    f"DELETE FROM {self.incidents_table} WHERE updated_at <> %s",
-                    (synced_at,),
-                )
-            else:
-                tx.execute(f"DELETE FROM {self.incidents_table}")
-
-            tx.execute(
-                f"""
-                INSERT INTO {self.metadata_table} (
-                    projection_name, last_synced_at, sync_generation, monitor_count, incident_count
-                ) VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (projection_name) DO UPDATE SET
-                    last_synced_at = EXCLUDED.last_synced_at,
-                    sync_generation = EXCLUDED.sync_generation,
-                    monitor_count = EXCLUDED.monitor_count,
-                    incident_count = EXCLUDED.incident_count
-                """,
-                ("dashboard", synced_at, sync_generation, len(inventory_rows), len(incident_rows)),
+        except Exception as error:
+            if _is_missing_relation_error(error) or _is_missing_column_error(error):
+                self._schema_ensured = False
+            self.mark_projection_degraded(
+                str(error),
+                max_watermark_us=incoming_watermark_us,
             )
+            raise
+        return True
 
-    def has_synced_projection(self) -> bool:
-        """Return True once the dashboard projection has completed at least one atomic sync."""
+    def _read_projection_metadata(self) -> tuple[dict[str, Any] | None, bool]:
         if not self.configured:
-            return False
+            return None, False
         try:
             frame = self._connection.query(
                 f"""
-                SELECT 1 AS synced
+                SELECT
+                    projection_name,
+                    last_synced_at,
+                    sync_generation,
+                    monitor_count,
+                    incident_count,
+                    source_revision,
+                    source_watermark_us,
+                    sync_status,
+                    last_error
                 FROM {self.metadata_table}
                 WHERE projection_name = %s
                 LIMIT 1
                 """,
                 ("dashboard",),
             )
-            return not frame.empty
         except Exception as error:
-            if not _is_missing_relation_error(error):
+            if _is_missing_relation_error(error):
+                self._schema_ensured = False
+                return None, True
+            if not _is_missing_column_error(error):
                 raise
+            self._schema_ensured = False
+            try:
+                legacy_frame = self._connection.query(
+                    f"""
+                    SELECT
+                        projection_name,
+                        last_synced_at,
+                        sync_generation,
+                        monitor_count,
+                        incident_count
+                    FROM {self.metadata_table}
+                    WHERE projection_name = %s
+                    LIMIT 1
+                    """,
+                    ("dashboard",),
+                )
+            except Exception as legacy_error:
+                if _is_missing_relation_error(legacy_error):
+                    return None, True
+                raise
+            if legacy_frame.empty:
+                return None, False
+            row = legacy_frame.iloc[0]
+            return (
+                {
+                    "projection_name": _clean_text(row.get("projection_name")) or "dashboard",
+                    "last_synced_at": row.get("last_synced_at"),
+                    "sync_generation": _clean_text(row.get("sync_generation")),
+                    "monitor_count": int(row.get("monitor_count") or 0),
+                    "incident_count": int(row.get("incident_count") or 0),
+                    "source_revision": "",
+                    "source_watermark_us": 0,
+                    "sync_status": "legacy",
+                    "last_error": "",
+                },
+                False,
+            )
+
+        if frame.empty:
+            return None, False
+        row = frame.iloc[0]
+        raw_watermark = row.get("source_watermark_us")
+        watermark_us = 0
+        if raw_watermark is not None and not pd.isna(raw_watermark):
+            watermark_us = int(raw_watermark)
+        return (
+            {
+                "projection_name": _clean_text(row.get("projection_name")) or "dashboard",
+                "last_synced_at": row.get("last_synced_at"),
+                "sync_generation": _clean_text(row.get("sync_generation")),
+                "monitor_count": int(row.get("monitor_count") or 0),
+                "incident_count": int(row.get("incident_count") or 0),
+                "source_revision": _clean_text(row.get("source_revision")).strip(),
+                "source_watermark_us": watermark_us,
+                "sync_status": _clean_text(row.get("sync_status")).strip().lower() or "ready",
+                "last_error": _clean_text(row.get("last_error")).strip(),
+            },
+            False,
+        )
+
+    def get_projection_metadata(self) -> dict[str, Any] | None:
+        """Return the shared dashboard projection metadata row, or None when unsynced/missing."""
+        metadata, _table_missing = self._read_projection_metadata()
+        return metadata
+
+    def has_synced_projection(self, *, expected_source_revision: str | None = None) -> bool:
+        """Return True when the dashboard projection is healthy and current."""
+        if not self.configured:
+            return False
+        expected_revision = _clean_text(expected_source_revision).strip()
+        metadata, table_missing = self._read_projection_metadata()
+        if metadata is None:
+            if not table_missing or expected_revision:
+                return False
             # Older schemas created before projection_metadata existed may already
             # have monitor_inventory populated from prior syncs.
             try:
@@ -1065,6 +1367,12 @@ class LakebaseReadModel:
                     return False
                 raise
             return not inventory.empty
+        sync_status = _clean_text(metadata.get("sync_status")).strip().lower()
+        if sync_status == "degraded":
+            return False
+        if expected_revision:
+            return _clean_text(metadata.get("source_revision")).strip() == expected_revision
+        return sync_status in {"ready", "legacy"}
 
     def get_monitor_summary(self) -> pd.DataFrame:
         if not self.configured:

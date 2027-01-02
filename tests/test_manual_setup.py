@@ -40,8 +40,8 @@ def test_build_manual_app_yaml_uses_literal_warehouse_id() -> None:
 
     assert parsed["command"] == [
         "gunicorn",
-        "--bind",
-        "0.0.0.0:8000",
+        "--config",
+        "python:model_landscape.gunicorn_config",
         "--workers",
         "2",
         "--threads",
@@ -50,6 +50,7 @@ def test_build_manual_app_yaml_uses_literal_warehouse_id() -> None:
         "120",
         "model_landscape.app:create_wsgi_app()",
     ]
+    assert "--bind" not in parsed["command"]
     assert all(isinstance(token, str) for token in parsed["command"])
     assert 'value: "wh-123"' in text
     assert "valueFrom: sql_warehouse" not in text
@@ -57,7 +58,48 @@ def test_build_manual_app_yaml_uses_literal_warehouse_id() -> None:
     assert 'value: "ml-drift-monitor-refresh"' in text
     assert 'value: "ml-drift-monitor-bootstrap-refresh"' in text
     assert env["MLFLOW_TRACKING_URI"] == "databricks"
+    assert env["USE_LAKEBASE_READ_MODEL"] == "false"
+    assert env["LAKEBASE_PGUSER"] == ""
     assert env["REQUIRE_USER_AUTH"] == "true"
+
+
+def test_build_manual_app_yaml_propagates_lakebase_settings() -> None:
+    enabled = yaml.safe_load(
+        build_manual_app_yaml(
+            ManualAppSettings(
+                app_name="ml-drift-monitor",
+                sql_warehouse_id="wh-123",
+                control_plane_catalog="demo_catalog",
+                control_plane_schema="monitoring_schema",
+                lakebase_instance_name="lb-inst",
+                lakebase_database_name="lb-db",
+                lakebase_pguser="lb-user",
+                lakebase_schema="custom_ui",
+            )
+        )
+    )
+    enabled_env = {entry["name"]: entry["value"] for entry in enabled["env"]}
+    assert enabled_env["USE_LAKEBASE_READ_MODEL"] == "true"
+    assert enabled_env["LAKEBASE_INSTANCE_NAME"] == "lb-inst"
+    assert enabled_env["LAKEBASE_DATABASE_NAME"] == "lb-db"
+    assert enabled_env["LAKEBASE_PGUSER"] == "lb-user"
+    assert enabled_env["LAKEBASE_SCHEMA"] == "custom_ui"
+
+    explicitly_disabled = yaml.safe_load(
+        build_manual_app_yaml(
+            ManualAppSettings(
+                app_name="ml-drift-monitor",
+                sql_warehouse_id="wh-123",
+                control_plane_catalog="demo_catalog",
+                control_plane_schema="monitoring_schema",
+                lakebase_instance_name="lb-inst",
+                lakebase_database_name="lb-db",
+                use_lakebase_read_model=False,
+            )
+        )
+    )
+    disabled_env = {entry["name"]: entry["value"] for entry in explicitly_disabled["env"]}
+    assert disabled_env["USE_LAKEBASE_READ_MODEL"] == "false"
 
 
 def test_build_manual_refresh_job_payload_uses_workspace_wheel_path() -> None:
@@ -192,8 +234,8 @@ def test_prepare_existing_app_source_script_writes_manual_app_yaml(tmp_path: Pat
     parsed = yaml.safe_load(text)
     assert parsed["command"] == [
         "gunicorn",
-        "--bind",
-        "0.0.0.0:8000",
+        "--config",
+        "python:model_landscape.gunicorn_config",
         "--workers",
         "2",
         "--threads",
@@ -212,3 +254,94 @@ def test_prepare_existing_app_source_script_writes_manual_app_yaml(tmp_path: Pat
     assert not list((output_dir / "model_landscape").rglob("*.pyc"))
     assert (output_dir / "requirements.txt").exists()
     assert "Prepared existing-app source tree" in result.stdout
+
+
+def test_prepare_existing_app_source_propagates_lakebase_flags_to_app_and_job(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    script_path = REPO_ROOT / "notebooks" / "prepare_existing_app_source.py"
+    spec = importlib.util.spec_from_file_location("prepare_existing_app_source_lb", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    enabled_dir = tmp_path / "enabled"
+    enabled_dir.mkdir()
+    enabled_args = type(
+        "Args",
+        (),
+        {
+            "app_name": "ml-drift-monitor",
+            "sql_warehouse_id": "wh-123",
+            "control_plane_catalog": "demo_catalog",
+            "control_plane_schema": "monitoring_schema",
+            "refresh_job_id": "42",
+            "refresh_job_name": "",
+            "bootstrap_refresh_job_id": "",
+            "bootstrap_refresh_job_name": "",
+            "workspace_source_path": "/Workspace/Users/test/manual",
+            "lakebase_instance_name": "lb-inst",
+            "lakebase_database_name": "lb-db",
+            "lakebase_pguser": "lb-user",
+            "lakebase_schema": "custom_ui",
+            "use_lakebase_read_model": True,
+        },
+    )()
+    module._write_manual_app_yaml(enabled_dir, enabled_args)
+    job_path = module._write_refresh_job_payload(
+        enabled_dir, enabled_args, "model_landscape-0.2.0-py3-none-any.whl"
+    )
+
+    app_env = {
+        entry["name"]: entry["value"]
+        for entry in yaml.safe_load((enabled_dir / "app.yaml").read_text())["env"]
+    }
+    job_params = {
+        entry["name"]: entry["default"] for entry in json.loads(job_path.read_text())["parameters"]
+    }
+    assert app_env["USE_LAKEBASE_READ_MODEL"] == "true"
+    assert job_params["use_lakebase_read_model"] == "true"
+    assert app_env["LAKEBASE_INSTANCE_NAME"] == job_params["lakebase_instance_name"] == "lb-inst"
+    assert app_env["LAKEBASE_DATABASE_NAME"] == job_params["lakebase_database_name"] == "lb-db"
+    assert app_env["LAKEBASE_PGUSER"] == job_params["lakebase_pguser"] == "lb-user"
+    assert app_env["LAKEBASE_SCHEMA"] == job_params["lakebase_schema"] == "custom_ui"
+
+    disabled_dir = tmp_path / "disabled"
+    disabled_dir.mkdir()
+    disabled_args = type(
+        "Args",
+        (),
+        {
+            "app_name": "ml-drift-monitor",
+            "sql_warehouse_id": "wh-123",
+            "control_plane_catalog": "demo_catalog",
+            "control_plane_schema": "monitoring_schema",
+            "refresh_job_id": "42",
+            "refresh_job_name": "",
+            "bootstrap_refresh_job_id": "",
+            "bootstrap_refresh_job_name": "",
+            "workspace_source_path": "/Workspace/Users/test/manual",
+            "lakebase_instance_name": "lb-inst",
+            "lakebase_database_name": "lb-db",
+            "lakebase_pguser": "lb-user",
+            "lakebase_schema": "custom_ui",
+            "use_lakebase_read_model": False,
+        },
+    )()
+    module._write_manual_app_yaml(disabled_dir, disabled_args)
+    disabled_job_path = module._write_refresh_job_payload(
+        disabled_dir, disabled_args, "model_landscape-0.2.0-py3-none-any.whl"
+    )
+    disabled_app_env = {
+        entry["name"]: entry["value"]
+        for entry in yaml.safe_load((disabled_dir / "app.yaml").read_text())["env"]
+    }
+    disabled_job_params = {
+        entry["name"]: entry["default"]
+        for entry in json.loads(disabled_job_path.read_text())["parameters"]
+    }
+    assert disabled_app_env["USE_LAKEBASE_READ_MODEL"] == "false"
+    assert disabled_job_params["use_lakebase_read_model"] == "false"
+    assert disabled_app_env["LAKEBASE_PGUSER"] == "lb-user"

@@ -25,8 +25,8 @@ resources:
       config:
         command:
           - gunicorn
-          - --bind
-          - "0.0.0.0:8000"
+          - --config
+          - "python:model_landscape.gunicorn_config"
           - --workers
           - "2"
           - --threads
@@ -49,6 +49,8 @@ resources:
             value_from: refresh_job
           - name: REFRESH_JOB_NAME
             value: ${resources.jobs.refresh_control_plane.name}
+          - name: USE_LAKEBASE_READ_MODEL
+            value: ${var.use_lakebase_read_model}
           - name: LAKEBASE_SCHEMA
             value: ${var.lakebase_schema}
           # Fail source-table reads instead of falling back to the service

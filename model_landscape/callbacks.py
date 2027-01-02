@@ -1496,10 +1496,15 @@ def _render_workspace_readiness(readiness_state: dict | None) -> html.Div:
     else:
         bootstrap_immediate_text = "Unavailable"
 
+    has_lakebase_target = bool(
+        str(getattr(settings, "lakebase_instance_name", "") or "").strip()
+        or str(getattr(settings, "lakebase_database_name", "") or "").strip()
+        or str(getattr(settings, "lakebase_host", "") or "").strip()
+    )
     lakebase_text = "Warehouse-only"
     if readiness.get("lakebase_ready") is False:
         lakebase_text = "Incomplete optional config"
-    elif settings.use_lakebase_read_model:
+    elif settings.use_lakebase_read_model and has_lakebase_target:
         lakebase_text = "Configured"
 
     checks = pd.DataFrame(

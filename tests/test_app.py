@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+import yaml
 from dash import Dash, dcc, no_update
 from dash.development.base_component import Component
 from flask import Flask
+from gunicorn.app.wsgiapp import WSGIApplication
 
 from model_landscape import app as app_module
 from model_landscape import callbacks as callbacks_module
@@ -4342,3 +4346,107 @@ def test_render_refresh_diagnostics_handles_incomplete_telemetry_state() -> None
     )
     assert "No compute footprint data yet" in guidance
     assert "indicate No compute footprint data yet" not in guidance
+
+
+def test_gunicorn_config_resolves_dynamic_port_and_validates_bounds() -> None:
+    from model_landscape.gunicorn_config import resolve_bind_address, resolve_bind_port
+
+    assert resolve_bind_port({}) == 8000
+    assert resolve_bind_address({}) == "0.0.0.0:8000"
+    assert resolve_bind_address({"PORT": "8000"}) == "0.0.0.0:8000"
+    assert resolve_bind_address({"PORT": "8899"}) == "0.0.0.0:8899"
+    assert resolve_bind_address({"DATABRICKS_APP_PORT": "8899"}) == "0.0.0.0:8899"
+    assert resolve_bind_address({"PORT": "", "DATABRICKS_APP_PORT": "8899"}) == "0.0.0.0:8899"
+    assert resolve_bind_address({"PORT": "8899", "DATABRICKS_APP_PORT": "9900"}) == "0.0.0.0:8899"
+
+    for invalid in ("abc", "0", "-1", "65536"):
+        with pytest.raises(ValueError, match="between 1 and 65535"):
+            resolve_bind_port({"PORT": invalid})
+        with pytest.raises(ValueError, match="between 1 and 65535"):
+            resolve_bind_port({"DATABRICKS_APP_PORT": invalid})
+
+
+@pytest.mark.parametrize(
+    ("env_overrides", "expected_bind"),
+    [
+        ({}, "0.0.0.0:8000"),
+        ({"PORT": "8000"}, "0.0.0.0:8000"),
+        ({"PORT": "8899"}, "0.0.0.0:8899"),
+        ({"DATABRICKS_APP_PORT": "8899"}, "0.0.0.0:8899"),
+        ({"PORT": "8899", "DATABRICKS_APP_PORT": "9900"}, "0.0.0.0:8899"),
+    ],
+)
+def test_gunicorn_wsgi_application_binds_dynamic_port_from_checked_in_command(
+    monkeypatch,
+    env_overrides: dict[str, str],
+    expected_bind: str,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    command = yaml.safe_load((repo_root / "app.yaml").read_text())["command"]
+
+    monkeypatch.delenv("GUNICORN_CMD_ARGS", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.delenv("DATABRICKS_APP_PORT", raising=False)
+    for key, value in env_overrides.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", list(command))
+    monkeypatch.delitem(sys.modules, "model_landscape.gunicorn_config", raising=False)
+
+    gunicorn_app = WSGIApplication(prog=command[0])
+
+    assert gunicorn_app.cfg.bind == [expected_bind]
+    assert not any(addr.startswith("127.0.0.1:") for addr in gunicorn_app.cfg.bind)
+    assert gunicorn_app.cfg.workers == 2
+    assert gunicorn_app.cfg.threads == 4
+    assert gunicorn_app.cfg.timeout == 120
+
+    wsgi_callable = gunicorn_app.wsgi()
+    assert isinstance(wsgi_callable, Flask)
+    response = wsgi_callable.test_client().get("/healthz")
+    assert response.status_code == 200
+    assert response.get_json() == {"status": "ok"}
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_render_workspace_readiness_requires_lakebase_target_for_configured_status(
+    monkeypatch,
+) -> None:
+    readiness = {
+        "overall_mode": "fully_ready",
+        "control_plane_ready": True,
+        "warehouse_ready": True,
+        "refresh_workflow_resolved": True,
+        "scheduler_path_available": True,
+        "run_now_available": True,
+        "lakebase_ready": True,
+    }
+
+    monkeypatch.setattr(
+        callbacks_module,
+        "settings",
+        SimpleNamespace(
+            use_lakebase_read_model=True,
+            lakebase_instance_name="",
+            lakebase_database_name="",
+            lakebase_host="",
+        ),
+    )
+    without_target = str(callbacks_module._render_workspace_readiness(readiness))
+    assert "Warehouse-only" in without_target
+    assert "Configured" not in without_target
+
+    monkeypatch.setattr(
+        callbacks_module,
+        "settings",
+        SimpleNamespace(
+            use_lakebase_read_model=True,
+            lakebase_instance_name="lb-inst",
+            lakebase_database_name="lb-db",
+            lakebase_host="",
+        ),
+    )
+    with_target = str(callbacks_module._render_workspace_readiness(readiness))
+    assert "Configured" in with_target
